@@ -237,7 +237,13 @@ impl Options {
                     copy_to.display()
                 ));
             }
-            options.copy_to = Some(directory.join(copy_to));
+            // A path absolute on the machine that builds stays as it is, in that
+            // machine's own form; joining replaces only what is absolute here.
+            options.copy_to = Some(if buildd::config::absolute_somewhere(&copy_to) {
+                copy_to
+            } else {
+                directory.join(copy_to)
+            });
         }
         let misplaced = args
             .iter()
@@ -1002,6 +1008,8 @@ mod tests {
                 "{relative:?}"
             );
         }
+        let (options, _) = take(&["--os=windows", "--copy-to=C:/out"]);
+        assert_eq!(options.unwrap().copy_to, Some("C:/out".into()));
         let (options, _) = take(&["--host=air", "--os=macos", "--copy-to=/out"]);
         assert_eq!(options.unwrap().host.as_deref(), Some("air"));
         assert!(take(&["--host=air", "--copy-to=out"]).0.is_err());
