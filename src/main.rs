@@ -55,9 +55,10 @@ usage:
       afterwards; never the slot's) and CARGO_BUILD_JOBS. With --copy-to,
       what it left in BUILDD_OUT is moved into DIR on the machine that ran
       it once it succeeds. Withdrawing it stops its whole process group.
-      --keep-target NAME makes CARGO_TARGET_DIR a target the slot keeps
-      between runs into NAME, so Cargo compiles only what changed; such a
-      run goes to the slot keeping NAME and waits for it while it is busy.
+      --keep-target NAME runs it in a checkout and CARGO_TARGET_DIR the
+      slot keeps between runs into NAME, so Cargo compiles only what
+      changed; such a run goes to the slot keeping NAME and waits for it
+      while it is busy.
   buildd status
       Show the build slots and the queue.
   buildd plan check|clippy|build|test|nextest|run [OPTIONS] [ARGS...]

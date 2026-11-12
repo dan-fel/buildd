@@ -176,11 +176,9 @@ impl SlotDirectory {
         self.0.join("target")
     }
 
-    /// The Cargo target directory the slot keeps for runs into kept target
-    /// `name`: inside its own target, so measurement, disk admission and
-    /// eviction count it like the rest.
-    pub(crate) fn kept_target(&self, name: &str) -> PathBuf {
-        self.target().join(kept_unit(name))
+    /// What the slot keeps for runs into kept target `name`.
+    pub(crate) fn kept(&self, name: &str) -> KeptTarget {
+        KeptTarget(self.target().join(kept_unit(name)))
     }
 
     /// The tree the slot's checkout holds.
@@ -213,11 +211,16 @@ impl SlotDirectory {
             .map_err(|error| format!("could not write {}: {error}", path.display()))
     }
 
-    /// Makes the checkout hold exactly `revision`: files that differ are
-    /// written, files the tree lacks are removed, and every other file keeps
-    /// its modification time.
+    /// Makes the checkout hold exactly `revision`, as [`check_out`] does,
+    /// once the slot is claimed for `repository`.
     pub(crate) fn materialize(&self, repository: &Path, revision: &Revision) -> Result<(), String> {
-        let source = self.source();
+        self.claim(repository)?;
+        check_out(&self.source(), repository, revision)
+    }
+
+    /// Records that the slot belongs to `repository`, as a daemon restoring
+    /// slots reads it, before anything is built in it.
+    pub(crate) fn claim(&self, repository: &Path) -> Result<(), String> {
         let project = self
             .0
             .parent()
@@ -237,31 +240,7 @@ impl SlotDirectory {
                     .to_string_lossy(),
             )),
             repository.as_os_str().as_encoded_bytes(),
-        )?;
-        if !source.join(".git").exists() {
-            std::fs::create_dir_all(&source)
-                .map_err(|error| format!("could not create {}: {error}", source.display()))?;
-            let mut init = git::command(&source);
-            init.args(["init", "-q", "--template="]);
-            git::run(init)?;
-        }
-        let alternates = source.join(".git/objects/info/alternates");
-        std::fs::create_dir_all(alternates.parent().expect("alternates has a parent"))
-            .map_err(|error| format!("could not write {}: {error}", alternates.display()))?;
-        write_identity(
-            &alternates,
-            &alternates.with_extension("partial"),
-            format!("{}\n", repository.join("objects").display()).as_bytes(),
-        )?;
-
-        let commit = git::snapshot_commit(git::command(&source), revision, None)?;
-        let mut reset = git::command(&source);
-        reset.args(["reset", "-q", "--hard", &commit]);
-        git::run(reset)?;
-        let mut clean = git::command(&source);
-        clean.args(["clean", "-q", "-ffdx"]);
-        git::run(clean)?;
-        Ok(())
+        )
     }
 
     /// What the slot's target holds: everything eviction may remove, with
@@ -283,6 +262,61 @@ impl SlotDirectory {
             total: usage.total,
             shared: usage.shared,
         })
+    }
+}
+
+/// Makes the git checkout at `source`, whose objects come from
+/// `repository`, hold exactly `revision`: files that differ are written,
+/// files the tree lacks are removed, and every other file keeps its
+/// modification time.
+fn check_out(source: &Path, repository: &Path, revision: &Revision) -> Result<(), String> {
+    if !source.join(".git").exists() {
+        std::fs::create_dir_all(source)
+            .map_err(|error| format!("could not create {}: {error}", source.display()))?;
+        let mut init = git::command(source);
+        init.args(["init", "-q", "--template="]);
+        git::run(init)?;
+    }
+    let alternates = source.join(".git/objects/info/alternates");
+    std::fs::create_dir_all(alternates.parent().expect("alternates has a parent"))
+        .map_err(|error| format!("could not write {}: {error}", alternates.display()))?;
+    write_identity(
+        &alternates,
+        &alternates.with_extension("partial"),
+        format!("{}\n", repository.join("objects").display()).as_bytes(),
+    )?;
+
+    let commit = git::snapshot_commit(git::command(source), revision, None)?;
+    let mut reset = git::command(source);
+    reset.args(["reset", "-q", "--hard", &commit]);
+    git::run(reset)?;
+    let mut clean = git::command(source);
+    clean.args(["clean", "-q", "-ffdx"]);
+    git::run(clean)?;
+    Ok(())
+}
+
+/// The checkout and Cargo target a slot keeps for runs into one kept
+/// target, inside the slot's own target, so measurement, disk admission
+/// and eviction count them like the rest. The checkout is its own: other
+/// trees built in the slot never rewrite its files, so Cargo finds the
+/// target as current as the last run into it left it.
+pub(crate) struct KeptTarget(PathBuf);
+
+impl KeptTarget {
+    /// The checkout runs into it run in.
+    pub(crate) fn source(&self) -> PathBuf {
+        self.0.join("src")
+    }
+
+    /// The Cargo target directory Cargo those runs start builds into.
+    pub(crate) fn target(&self) -> PathBuf {
+        self.0.join("target")
+    }
+
+    /// Makes its checkout hold exactly `revision`, as [`check_out`] does.
+    pub(crate) fn materialize(&self, repository: &Path, revision: &Revision) -> Result<(), String> {
+        check_out(&self.source(), repository, revision)
     }
 }
 
@@ -1075,12 +1109,13 @@ mod tests {
     fn a_kept_target_is_one_unit_and_its_profiles_are_not_the_slots() {
         let home = TempDir::new();
         let slot = SlotDirectory::new(&home.0, Path::new("/repo/.git"), 0);
-        let kept = slot.kept_target("release");
-        assert_eq!(kept, slot.target().join(".kept/release"));
+        let kept = slot.kept("release");
+        assert_eq!(kept.source(), slot.target().join(".kept/release/src"));
+        assert_eq!(kept.target(), slot.target().join(".kept/release/target"));
         for name in [
             "debug/deps/libapp-0123456789abcdef.rlib",
-            ".kept/release/aarch64-apple-darwin/release/deps/libapp-fedcba9876543210.rlib",
-            ".kept/release/aarch64-apple-darwin/release/app",
+            ".kept/release/target/aarch64-apple-darwin/release/deps/libapp-fedcba9876543210.rlib",
+            ".kept/release/src/src/lib.rs",
         ] {
             file(&slot.target().join(name), 1000);
         }
@@ -1102,6 +1137,38 @@ mod tests {
             .unwrap();
         assert!(item.freeable >= 2000, "the whole kept target goes with it");
         assert!(inventory.total >= 3000);
+    }
+
+    #[test]
+    fn a_kept_target_checks_out_its_own_tree_and_leaves_the_slots_alone() {
+        let repository = repository();
+        let home = TempDir::new();
+        let scratch = TempDir::new();
+        let source = resolve(&repository.0).unwrap();
+        let first = source.snapshot(&scratch.0).unwrap();
+        std::fs::write(repository.0.join("a.txt"), "changed\n").unwrap();
+        let second = source.snapshot(&scratch.0).unwrap();
+        let slot = SlotDirectory::new(&home.0, &source.repository, 0);
+        slot.materialize(&source.repository, &first).unwrap();
+        let kept = slot.kept("release");
+        kept.materialize(&source.repository, &second).unwrap();
+        let slot_file = slot.source().join("a.txt");
+        let written = modified(&slot_file);
+        // Another tree in the slot rewrites the slot's checkout, never the
+        // kept one's: its files keep the times Cargo last saw.
+        let kept_file = kept.source().join("a.txt");
+        let kept_written = modified(&kept_file);
+        slot.materialize(&source.repository, &second).unwrap();
+        slot.materialize(&source.repository, &first).unwrap();
+        kept.materialize(&source.repository, &second).unwrap();
+        assert_eq!(std::fs::read_to_string(&slot_file).unwrap(), "a\n");
+        assert_eq!(std::fs::read_to_string(&kept_file).unwrap(), "changed\n");
+        assert_eq!(modified(&kept_file), kept_written);
+        assert!(modified(&slot_file) >= written);
+        assert_eq!(
+            git(&kept.source(), &["rev-parse", "HEAD^{tree}"]).trim(),
+            second.to_string()
+        );
     }
 
     #[test]

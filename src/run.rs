@@ -2,9 +2,10 @@
 //! snapshot a Cargo build would compile, in a build slot, under the same
 //! queue, job budget, drain and cancellation.
 //!
-//! - **Directory.** The slot's checkout of the snapshot, in the directory
-//!   the client asked from. A program named with a `/` is a path from
-//!   there; a bare name is looked up in the daemon's `PATH`.
+//! - **Directory.** The slot's checkout of the snapshot, or for a run into
+//!   a kept target that target's own checkout, in the directory the client
+//!   asked from. A program named with a `/` is a path from there; a bare
+//!   name is looked up in the daemon's `PATH`.
 //! - **Environment.** The daemon's, plus `BUILDD_TREE` (the snapshot's tree
 //!   id), `BUILDD_JOBS` (the cores it may keep busy: `test_jobs`, which the
 //!   budget charges it for as it charges tests) and `BUILDD_OUT` (an empty

@@ -34,7 +34,8 @@
 //!   anywhere else it would build from scratch. A kept target is one
 //!   compiled unit of the slot, so its use, persistence and eviction follow
 //!   the rules for units. Without a slot keeping it, it is placed like
-//!   any build and kept where it ran.
+//!   any build and kept where it ran. It has its own checkout, so the run
+//!   leaves the slot's tree as it was.
 //! - **Urgency.** Urgent work goes ahead of every other build. While it is
 //!   queued or running, every other running build is stopped and queued
 //!   again at its place, its clients told, and no other build starts. A
@@ -1770,8 +1771,12 @@ impl<D: Distance> Scheduler<D> {
                 .size
                 .filter(|_| entry.unmeasured == 0)
                 .map(|size| (Compilation::of(job), size));
-            entry.revision = Some(job.revision.clone());
-            entry.worktree = Some(job.waiters[0].worktree.clone());
+            // A run into a kept target builds in that target's own
+            // checkout; the slot's keeps the tree it had.
+            if job.operation.kept_target.is_none() {
+                entry.revision = Some(job.revision.clone());
+                entry.worktree = Some(job.waiters[0].worktree.clone());
+            }
             entry.used = self.clock;
             let job = self.jobs.get_mut(&id).expect("chosen above");
             job.wait = None;
@@ -2559,12 +2564,14 @@ impl<D: Distance> Scheduler<D> {
                     .any(|slot| slot.repository == job.repository && slot.index == *index)
             })
             .expect("a repository with fewer than capacity slots has a free index");
+        // A run into a kept target leaves the slot's own checkout empty.
+        let checked_out = job.operation.kept_target.is_none();
         self.slots.push(Slot {
             repository: job.repository.clone(),
             index,
             job: None,
-            revision: Some(job.revision.clone()),
-            worktree: Some(job.waiters[0].worktree.clone()),
+            revision: checked_out.then(|| job.revision.clone()),
+            worktree: checked_out.then(|| job.waiters[0].worktree.clone()),
             used: 0,
             chore: None,
             generation: 0,
@@ -6074,6 +6081,9 @@ mod tests {
                 .position(|slot| slot.units.contains_key(&unit))
                 .expect("the slot keeps the target from the start");
             assert_eq!(scheduler.slots[holder].index, keeper);
+            // The run builds in the kept target's own checkout: the slot's
+            // checkout holds no tree it knows of yet.
+            assert_eq!(scheduler.slots[holder].revision, None);
             for job in [run, ordinary] {
                 let effects = scheduler.exited(job, &ok(), None, BuildReport::default());
                 complete_measurements(&mut scheduler, effects);

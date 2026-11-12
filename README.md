@@ -90,11 +90,12 @@ done. Their clients hear that they were stopped and see them start over.
 
 `run` executes any command on the same snapshot a Cargo build would use.
 Cargo it starts gets a fresh target that goes with the run, or with
-`--keep-target NAME` a target its slot keeps between runs into `NAME`, so a
-release script compiles only what changed since its last run. Such a run
-returns to the slot that keeps its target and waits for it while it is
-busy; the kept target counts toward the slot's disk and is evicted whole
-when it is the least recently used.
+`--keep-target NAME` a checkout and target its slot keeps between runs into
+`NAME`, so a release script compiles only what changed since its last run;
+other trees built in the slot never touch them. Such a run returns to the
+slot that keeps its target and waits for it while it is busy; the kept
+target counts toward the slot's disk and is evicted whole when it is the
+least recently used.
 
 A `[[prewarm]]` entry in `config.toml` builds each new commit of a branch as
 optional work, waiting behind every other build. A run into a kept target

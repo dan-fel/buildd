@@ -35,7 +35,7 @@ use crate::run::{self, RunDirectory};
 use crate::scheduler::{
     Effect, JobId, Measurement, Removal, Scheduler, SlotKey, Start, Stop, Submission, WaiterId,
 };
-use crate::slot::{self, Inventory, SlotDirectory, SlotRecord, slot_name};
+use crate::slot::{self, Inventory, KeptTarget, SlotDirectory, SlotRecord, slot_name};
 use crate::snapshot::{self, Source};
 use crate::socket::{UnixListener, UnixStream};
 use crate::spawn::{Descriptor, Group, outcome, spawn};
@@ -1655,14 +1655,25 @@ impl Building {
         });
     }
 
+    /// Makes the build's checkout hold its tree: the slot's own, or for a
+    /// run into a kept target that target's, which other trees built in
+    /// the slot never touch. The slot is claimed either way.
+    fn check_out(&self) -> Result<(), String> {
+        let (repository, revision) = (&self.start.repository, &self.start.revision);
+        match &self.start.operation.kept_target {
+            Some(name) => self
+                .slot
+                .claim(repository)
+                .and_then(|()| self.slot.kept(name).materialize(repository, revision)),
+            None => self.slot.materialize(repository, revision),
+        }
+    }
+
     /// How the build ended and, when Cargo or the command ran, what it
     /// used.
     fn outcome(&self) -> (Outcome, Option<Usage>) {
         let failed = |reason: String| (Outcome::Failed { reason }, None);
-        if let Err(reason) = self
-            .slot
-            .materialize(&self.start.repository, &self.start.revision)
-        {
+        if let Err(reason) = self.check_out() {
             return failed(reason);
         }
         // Cargo runs on its implicit job and takes the rest from the build's
@@ -1826,7 +1837,16 @@ impl Building {
     /// its outputs where the request asked once it succeeds.
     fn run_command(&self) -> (Outcome, Option<Usage>) {
         let failed = |reason: String| (Outcome::Failed { reason }, None);
-        let directory = self.slot.source().join(&self.start.prefix);
+        let kept = self
+            .start
+            .operation
+            .kept_target
+            .as_deref()
+            .map(|name| self.slot.kept(name));
+        let source = kept
+            .as_ref()
+            .map_or_else(|| self.slot.source(), KeptTarget::source);
+        let directory = source.join(&self.start.prefix);
         if !directory.is_dir() {
             return failed(format!(
                 "tree {} has no directory ./{} to run in",
@@ -1838,10 +1858,9 @@ impl Building {
             Ok(own) => own,
             Err(reason) => return failed(reason),
         };
-        let target = match &self.start.operation.kept_target {
-            Some(name) => self.slot.kept_target(name),
-            None => own.target(),
-        };
+        let target = kept
+            .as_ref()
+            .map_or_else(|| own.target(), KeptTarget::target);
         let command = run::command(
             &directory,
             &self.start.operation,
@@ -1851,14 +1870,11 @@ impl Building {
             self.test_jobs,
         );
         let ran = self.execute(command, &[], Stream::Stdout);
-        // Whatever the command changed in the checkout, the slot holds the
-        // tree it names again. A failure here leaves that to the next
-        // build's checkout, which makes the same reset.
-        if let Err(error) = self
-            .slot
-            .materialize(&self.start.repository, &self.start.revision)
-        {
-            log!("{}: {error}", self.slot.path().display());
+        // Whatever the command changed in the checkout, it holds the tree
+        // it names again. A failure here leaves that to the next build's
+        // checkout, which makes the same reset.
+        if let Err(error) = self.check_out() {
+            log!("{}: {error}", source.display());
         }
         let (status, usage) = match ran {
             Ok(ran) => ran,
