@@ -61,7 +61,8 @@ pub enum Priority {
 }
 
 /// A branch whose new commits buildd builds as optional work, so the
-/// worktrees branching from it find warm slots.
+/// worktrees branching from it find warm slots, and runs into kept targets
+/// find them current.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prewarm {
@@ -72,8 +73,14 @@ pub struct Prewarm {
     /// The OS to build on, as `--os` names it; this machine when absent.
     #[serde(default)]
     pub os: Option<String>,
-    /// The builds, each a buildd command and Cargo's arguments:
-    /// `["test", "--workspace", "--no-run"]`.
+    /// The host to build on, as `--host` names it: a configured remote or
+    /// `local`; any host matching `os` when absent.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// The builds, each a buildd command and Cargo's arguments,
+    /// `["test", "--workspace", "--no-run"]`, or a run with its kept target
+    /// and command,
+    /// `["run", "--keep-target", "release", "--", "./release.sh"]`.
     pub builds: Vec<Vec<String>>,
 }
 
@@ -262,20 +269,33 @@ impl Config {
 }
 
 /// The operation a prewarm build names: a buildd command and Cargo's
-/// arguments.
+/// arguments, or `run`, a kept target and the command after `--`. A run
+/// prewarms only into a kept target: nothing else it builds outlives it.
 ///
 /// # Errors
-/// When it is empty, names no command, or takes over the slot.
+/// When it is empty, names no command, or takes over the slot; or when a
+/// run keeps no target or names no command.
 pub fn prewarm_operation(build: &[String]) -> Result<crate::cargo::Operation, String> {
     let (command, args) = build.split_first().ok_or("an empty build")?;
     let command = crate::cargo::Command::parse(command)
-        .filter(|command| command.uses_cargo())
-        .ok_or_else(|| format!("unknown command `{command}`: prewarming runs Cargo"))?;
+        .ok_or_else(|| format!("unknown command `{command}`"))?;
+    let (args, kept_target) = if command.uses_cargo() {
+        (args.to_vec(), None)
+    } else {
+        let usage = "a prewarm run is [\"run\", \"--keep-target\", NAME, \"--\", COMMAND, ...]";
+        let [option, name, separator, program @ ..] = args else {
+            return Err(usage.into());
+        };
+        if option != "--keep-target" || separator != "--" {
+            return Err(usage.into());
+        }
+        (program.to_vec(), Some(name.clone()))
+    };
     let operation = crate::cargo::Operation {
         command,
-        args: args.to_vec(),
+        args,
         rustflags: Vec::new(),
-        kept_target: None,
+        kept_target,
     };
     operation.validate()?;
     Ok(operation)
@@ -413,10 +433,25 @@ mod tests {
             prewarm_operation(&prewarm.builds[0]).unwrap().command,
             crate::cargo::Command::Test
         );
+        write(
+            "[[prewarm]]\nrepository = \"/work/app\"\nbranch = \"main\"\nhost = \"local\"\n\
+             builds = [[\"run\", \"--keep-target\", \"release\", \"--\", \"./release.sh\", \"x\"]]\n",
+        );
+        let prewarm = &Config::load(&home.0).unwrap().prewarm[0];
+        assert_eq!(prewarm.host.as_deref(), Some("local"));
+        let run = prewarm_operation(&prewarm.builds[0]).unwrap();
+        assert_eq!(run.command, crate::cargo::Command::Run);
+        assert_eq!(run.kept_target.as_deref(), Some("release"));
+        assert_eq!(run.args, ["./release.sh", "x"]);
         for refused in [
             "builds = [[]]",
             "builds = [[\"frobnicate\"]]",
             "builds = [[\"test\", \"--target-dir\", \"x\"]]",
+            // A run prewarms a kept target, and names its command.
+            "builds = [[\"run\", \"--\", \"./release.sh\"]]",
+            "builds = [[\"run\", \"--keep-target\", \"release\", \"--\"]]",
+            "builds = [[\"run\", \"--keep-target\", \"../x\", \"--\", \"./release.sh\"]]",
+            "builds = [[\"run\", \"--keep-target\", \"release\", \"./release.sh\"]]",
         ] {
             write(&format!(
                 "[[prewarm]]\nrepository = \"/work/app\"\nbranch = \"main\"\n{refused}\n"

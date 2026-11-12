@@ -11,6 +11,10 @@
 //!
 //! Optional work waits behind every other build and leaves a slot free; a
 //! newer commit's builds replace queued older ones, as for any worktree.
+//! A run into a kept target keeps that target at the branch's latest
+//! commit, so a later run of the same commit into it, such as a release,
+//! finds nothing to compile; urgent work stops it and continues from what
+//! it compiled.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -110,7 +114,7 @@ fn submit(home: &Path, prewarm: &Prewarm, worktree: &Path, build: &[String]) -> 
         copy_to: None,
         rerun_all: false,
         os: prewarm.os.clone(),
-        host: None,
+        host: prewarm.host.clone(),
         exclusive: false,
         urgent: false,
         optional: true,

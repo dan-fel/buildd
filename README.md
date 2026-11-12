@@ -96,6 +96,20 @@ returns to the slot that keeps its target and waits for it while it is
 busy; the kept target counts toward the slot's disk and is evicted whole
 when it is the least recently used.
 
+A `[[prewarm]]` entry in `config.toml` builds each new commit of a branch as
+optional work, waiting behind every other build. A run into a kept target
+there keeps that target at the branch's latest commit, so a release of that
+commit finds nothing left to compile, and urgent work stops the prewarm and
+continues from what it compiled:
+
+```toml
+[[prewarm]]
+repository = "/work/app"
+branch = "main"
+host = "pc"
+builds = [["run", "--keep-target", "release", "--", "./release.sh"]]
+```
+
 A Windows machine can build for the others, with `os = "windows"` and `command = "buildd serve"`. Its daemon sends nothing on to other machines, and a cancelled build stops at once, without the grace period Unix builds get.
 
 ## Configuration and limits
