@@ -26,6 +26,7 @@ pub(crate) struct Placement {
     copy_to: Option<PathBuf>,
     rerun_all: bool,
     exclusive: bool,
+    urgent: bool,
 }
 
 impl Placement {
@@ -36,6 +37,7 @@ impl Placement {
             && self.copy_to == request.copy_to
             && self.rerun_all == request.rerun_all
             && self.exclusive == request.exclusive
+            && self.urgent == request.urgent
     }
 }
 
@@ -126,6 +128,7 @@ impl Router {
             copy_to: request.copy_to.clone(),
             rerun_all: request.rerun_all,
             exclusive: request.exclusive,
+            urgent: request.urgent,
         });
         self.placements
             .retain(|placement| placement.strong_count() > 0);
@@ -428,6 +431,7 @@ mod tests {
                 command: Command::Check,
                 args: Vec::new(),
                 rustflags: Vec::new(),
+                kept_target: None,
             },
             label: None,
             copy_to: None,
@@ -435,6 +439,7 @@ mod tests {
             os: None,
             host: None,
             exclusive: false,
+            urgent: false,
             optional: false,
         }
     }

@@ -36,9 +36,14 @@ usage:
         --exclusive        wait for active builds, then run alone on that host;
                            later submissions wait even with spare capacity;
                            it runs at the daemon's priority, not below it
+        --urgent           go ahead of every build on that host: running
+                           builds stop and queue again, and nothing else
+                           starts until urgent work is done; it runs at the
+                           daemon's priority, not below it
       Without a constraint, use an enabled host with available capacity.
       Artifact exports without a host or OS constraint build locally.
-  buildd run [--json] [--copy-to DIR] [--os OS] [--host NAME] [--exclusive] -- COMMAND [ARGS...]
+  buildd run [--json] [--copy-to DIR] [--os OS] [--host NAME] [--exclusive] [--urgent]
+             [--keep-target NAME] -- COMMAND [ARGS...]
       Run COMMAND, not Cargo, on the same snapshot of this worktree a build
       would compile, in a build slot, queued and cancelled like builds, and
       exit with its status. It runs in the slot's checkout, in the
@@ -50,6 +55,9 @@ usage:
       afterwards; never the slot's) and CARGO_BUILD_JOBS. With --copy-to,
       what it left in BUILDD_OUT is moved into DIR on the machine that ran
       it once it succeeds. Withdrawing it stops its whole process group.
+      --keep-target NAME makes CARGO_TARGET_DIR a target the slot keeps
+      between runs into NAME, so Cargo compiles only what changed; such a
+      run goes to the slot keeping NAME and waits for it while it is busy.
   buildd status
       Show the build slots and the queue.
   buildd plan check|clippy|build|test|nextest|run [OPTIONS] [ARGS...]
@@ -161,7 +169,7 @@ fn hosts(home: &Path, args: Vec<String>) -> Result<ExitCode, String> {
 }
 
 /// The names of buildd's own options of a build.
-const OPTIONS: [&str; 7] = [
+const OPTIONS: [&str; 9] = [
     "--json",
     "--copy-to",
     "--rustflags",
@@ -169,6 +177,8 @@ const OPTIONS: [&str; 7] = [
     "--os",
     "--host",
     "--exclusive",
+    "--urgent",
+    "--keep-target",
 ];
 
 /// buildd's own options of a build, which come before Cargo's arguments.
@@ -181,6 +191,8 @@ struct Options {
     os: Option<String>,
     host: Option<String>,
     exclusive: bool,
+    urgent: bool,
+    kept_target: Option<String>,
 }
 
 impl Options {
@@ -212,6 +224,8 @@ impl Options {
                 "--json" if inline.is_none() => options.json = true,
                 "--rerun-all" if inline.is_none() => options.rerun_all = true,
                 "--exclusive" if inline.is_none() => options.exclusive = true,
+                "--urgent" if inline.is_none() => options.urgent = true,
+                "--keep-target" => options.kept_target = Some(value(&mut taken)?),
                 "--copy-to" => options.copy_to = Some(value(&mut taken)?.into()),
                 "--os" => options.os = Some(value(&mut taken)?),
                 "--host" => options.host = Some(value(&mut taken)?),
@@ -281,6 +295,7 @@ fn build(
             command,
             args,
             rustflags: options.rustflags,
+            kept_target: options.kept_target,
         },
         label: std::env::var("BUILDD_LABEL")
             .ok()
@@ -290,6 +305,7 @@ fn build(
         os: options.os,
         host: options.host,
         exclusive: options.exclusive,
+        urgent: options.urgent,
         optional: false,
     };
     if planning {
@@ -423,7 +439,9 @@ fn timing(ms: Option<u64>) -> String {
 fn run_arguments(options: &Options, args: Vec<String>) -> Result<Vec<String>, String> {
     if !options.rustflags.is_empty() || options.rerun_all {
         return Err(
-            "run compiles and tests nothing: it takes --json, --copy-to, --os and --host".into(),
+            "run compiles and tests nothing: it takes --json, --copy-to, --os, --host, \
+             --exclusive, --urgent and --keep-target"
+                .into(),
         );
     }
     match args.split_first() {
@@ -460,6 +478,9 @@ fn render(message: &Message, command: Command) {
                 "running on"
             };
             eprintln!("buildd: {doing} tree {} in slot {slot}", revision.short());
+        }
+        Message::Preempted { slot } => {
+            eprintln!("buildd: urgent work stopped this build in slot {slot}; queued again");
         }
         Message::Stdout { line } if !command.uses_cargo() => println!("{line}"),
         Message::Stdout { line } => match serde_json::from_str::<CargoMessage>(line) {
@@ -701,6 +722,13 @@ fn status(home: &Path) -> Result<ExitCode, String> {
     } else if queue.iter().any(|build| build.exclusive) {
         println!("exclusive build queued: later submissions wait on this host");
     }
+    if slots
+        .iter()
+        .any(|slot| slot.build.as_ref().is_some_and(|build| build.urgent))
+        || queue.iter().any(|build| build.urgent)
+    {
+        println!("urgent work: other builds stop and wait on this host");
+    }
     for slot in slots {
         let worktree = slot.worktree.map_or_else(String::new, |worktree| {
             format!(" for {}", worktree.display())
@@ -710,7 +738,7 @@ fn status(home: &Path) -> Result<ExitCode, String> {
             .map_or_else(String::new, |size| format!(" [{}]", gib(size)));
         match slot.build {
             Some(build) => println!(
-                "slot {}{size}: {} {} for {} ({}, compiled {} reused {}{}{})",
+                "slot {}{size}: {} {} for {} ({}, compiled {} reused {}{}{}{}{})",
                 slot.name,
                 build.revision.short(),
                 build.operation,
@@ -719,7 +747,9 @@ fn status(home: &Path) -> Result<ExitCode, String> {
                 build.compiled,
                 build.fresh,
                 if build.exclusive { ", exclusive" } else { "" },
+                if build.urgent { ", urgent" } else { "" },
                 if build.cancelled { ", cancelled" } else { "" },
+                if build.preempted { ", preempted" } else { "" },
             ),
             None => {
                 let doing = match slot.chore {
@@ -738,12 +768,13 @@ fn status(home: &Path) -> Result<ExitCode, String> {
             .as_ref()
             .map_or_else(String::new, |wait| format!(", {wait}"));
         println!(
-            "queued {}: {} {} (waited {}{}{why}) for {}",
+            "queued {}: {} {} (waited {}{}{}{why}) for {}",
             position + 1,
             build.revision.short(),
             build.operation,
             seconds(build.waited_ms),
             if build.exclusive { ", exclusive" } else { "" },
+            if build.urgent { ", urgent" } else { "" },
             build.who.join(", "),
         );
     }
@@ -921,6 +952,8 @@ mod tests {
                 os: None,
                 host: None,
                 exclusive: false,
+                urgent: false,
+                kept_target: None,
             }
         );
         assert_eq!(rest, ["--release", "--", "--json"]);
@@ -953,6 +986,32 @@ mod tests {
             run_arguments(&options, rest).unwrap(),
             ["benchmark", "--exclusive"]
         );
+    }
+
+    #[test]
+    fn urgent_work_and_kept_targets_are_options_before_the_command() {
+        let (options, rest) = take(&[
+            "--host",
+            "local",
+            "--urgent",
+            "--keep-target",
+            "release",
+            "--",
+            "build.sh",
+            "--urgent",
+        ]);
+        let options = options.unwrap();
+        assert!(options.urgent);
+        assert_eq!(options.kept_target.as_deref(), Some("release"));
+        assert_eq!(
+            run_arguments(&options, rest).unwrap(),
+            ["build.sh", "--urgent"]
+        );
+        let (options, _) = take(&["--keep-target=release", "--", "make"]);
+        assert_eq!(options.unwrap().kept_target.as_deref(), Some("release"));
+        assert!(take(&["--urgent=yes"]).0.is_err());
+        assert!(take(&["-p", "app", "--urgent"]).0.is_err());
+        assert!(take(&["--keep-target"]).0.is_err());
     }
 
     #[test]

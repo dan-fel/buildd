@@ -179,6 +179,7 @@ impl ActivityLog {
             EventKind::Dropped { .. } => totals.dropped += 1,
             EventKind::Cancelled { .. } => totals.cancelled += 1,
             EventKind::Evicted { .. }
+            | EventKind::Preempted { .. }
             | EventKind::Held { .. }
             | EventKind::Duplicated { .. }
             | EventKind::Refused { .. } => {}
@@ -270,6 +271,7 @@ mod tests {
             command: Command::Check,
             args: Vec::new(),
             rustflags: Vec::new(),
+            kept_target: None,
         }
     }
 
@@ -370,6 +372,7 @@ mod tests {
                         command: Command::Test,
                         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
                         rustflags: Vec::new(),
+                        kept_target: None,
                     },
                     revision: tree("t"),
                     outcome: Outcome::Exited { code: 0 },

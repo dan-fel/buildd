@@ -275,6 +275,7 @@ pub fn prewarm_operation(build: &[String]) -> Result<crate::cargo::Operation, St
         command,
         args: args.to_vec(),
         rustflags: Vec::new(),
+        kept_target: None,
     };
     operation.validate()?;
     Ok(operation)

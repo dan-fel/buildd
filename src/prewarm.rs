@@ -112,6 +112,7 @@ fn submit(home: &Path, prewarm: &Prewarm, worktree: &Path, build: &[String]) -> 
         os: prewarm.os.clone(),
         host: None,
         exclusive: false,
+        urgent: false,
         optional: true,
     };
     let home: PathBuf = home.to_owned();

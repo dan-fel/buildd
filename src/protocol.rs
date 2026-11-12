@@ -28,20 +28,34 @@ pub enum Request {
     },
     /// Build the current content of the worktree holding `directory`.
     // Older daemons ignore unknown fields. Version these requests so they
-    // reject exclusive work instead of silently running it concurrently.
-    #[serde(rename = "schedule_v2", alias = "schedule", alias = "build")]
+    // reject exclusive or urgent work and kept targets instead of silently
+    // running them as ordinary builds.
+    #[serde(
+        rename = "schedule_v3",
+        alias = "schedule_v2",
+        alias = "schedule",
+        alias = "build"
+    )]
     Build(BuildRequest),
     /// Explain placement for this worktree's current content without
     /// submitting, reserving capacity, or transferring its source.
-    #[serde(rename = "plan_v2", alias = "plan")]
+    #[serde(rename = "plan_v3", alias = "plan_v2", alias = "plan")]
     Plan(BuildRequest),
     /// A remote host's forecast. The tree need not have been pushed yet;
     /// source comparisons that cannot be made remain unknown.
-    #[serde(rename = "plan_revision_v2", alias = "plan_revision")]
+    #[serde(
+        rename = "plan_revision_v3",
+        alias = "plan_revision_v2",
+        alias = "plan_revision"
+    )]
     PlanRevision(RevisionRequest),
     /// Build a tree another machine's daemon pushed into this daemon's
     /// mirror of a project; answered like [`Request::Build`].
-    #[serde(rename = "build_revision_v2", alias = "build_revision")]
+    #[serde(
+        rename = "build_revision_v3",
+        alias = "build_revision_v2",
+        alias = "build_revision"
+    )]
     BuildRevision(RevisionRequest),
     /// The bare repository this daemon keeps for `project`, created when
     /// absent: where another daemon pushes trees. Answered with one
@@ -169,6 +183,11 @@ pub struct BuildRequest {
     /// builds finish first; later submissions wait until this build ends.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclusive: bool,
+    /// Urgent work, such as a release: it goes ahead of every other build on
+    /// the selected host, which stops the builds running there and queues
+    /// them again, and starts nothing else until urgent work is done.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
     /// Optional work, such as prewarming a branch: it waits behind every
     /// other build and starts only while another slot stays free. A build
     /// anyone else asks for is no longer optional.
@@ -212,6 +231,9 @@ pub struct RevisionRequest {
     /// Host-wide isolation, as [`BuildRequest::exclusive`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclusive: bool,
+    /// Precedence over other work, as [`BuildRequest::urgent`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub urgent: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optional: bool,
 }
@@ -310,6 +332,10 @@ pub enum Message {
     Waiting { wait: Wait },
     /// Cargo runs for `revision` in `slot`.
     Started { revision: Revision, slot: String },
+    /// Urgent work on the host stopped the running build; it is queued
+    /// again and starts over, with a new [`Message::Started`], once urgent
+    /// work is done. Output so far belongs to the stopped run.
+    Preempted { slot: String },
     /// A line of Cargo's standard output: JSON messages (diagnostics, the
     /// final build message) and test output; for `run`, of the command's.
     Stdout { line: String },
@@ -625,9 +651,15 @@ pub struct RunningBuild {
     pub fresh: u64,
     /// Nobody waits for it any more; it is being stopped.
     pub cancelled: bool,
+    /// Urgent work stopped it; it is being stopped and will run again.
+    #[serde(default)]
+    pub preempted: bool,
     /// This build owns the host until its processes and cleanup finish.
     #[serde(default)]
     pub exclusive: bool,
+    /// Urgent work: nothing else runs on the host meanwhile.
+    #[serde(default)]
+    pub urgent: bool,
     /// Jobs of the budget it uses now: Cargo's own and the tokens its
     /// processes took, and at least the tests' share while its tests run.
     #[serde(default)]
@@ -659,6 +691,9 @@ pub struct QueuedBuild {
     /// This build will run alone on the host.
     #[serde(default)]
     pub exclusive: bool,
+    /// Urgent work: it goes ahead of everything else on the host.
+    #[serde(default)]
+    pub urgent: bool,
     /// How long it is expected to take, from earlier builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate_ms: Option<u64>,
@@ -676,6 +711,11 @@ pub enum Wait {
     /// Exclusive work holds the host, or this exclusive build waits for the
     /// running builds to end.
     Exclusive,
+    /// Urgent work is queued or running on the host.
+    Urgent,
+    /// The run's kept target is in busy slot `slot`, where it waits to
+    /// build incrementally instead of starting cold in an idle one.
+    Kept { slot: String },
     /// It waits behind earlier builds that wait.
     Queue,
     /// It is expected to need `needed` bytes at its peak, more than the
@@ -695,6 +735,7 @@ impl Wait {
     pub fn same_reason(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Warm { hold }, Self::Warm { hold: other }) => hold.slot == other.slot,
+            (Self::Kept { slot }, Self::Kept { slot: other }) => slot == other,
             (Self::Disk { disk }, Self::Disk { disk: other }) => {
                 std::mem::discriminant(disk) == std::mem::discriminant(other)
             }
@@ -709,6 +750,8 @@ impl std::fmt::Display for Wait {
         match self {
             Self::Slot => f.write_str("waiting for a free slot"),
             Self::Exclusive => f.write_str("waiting for exclusive work on this host"),
+            Self::Urgent => f.write_str("waiting for urgent work on this host"),
+            Self::Kept { slot } => write!(f, "waiting for slot {slot}, which keeps its target"),
             Self::Queue => f.write_str("waiting behind earlier builds"),
             Self::Memory { needed, available } => write!(
                 f,
@@ -903,6 +946,14 @@ pub enum EventKind {
         operation: Operation,
         revision: Revision,
     },
+    /// Urgent work stopped `who`'s running build in `slot`; it is queued
+    /// again.
+    Preempted {
+        slot: String,
+        who: Vec<String>,
+        operation: Operation,
+        revision: Revision,
+    },
     /// More crates than before are compiled in several variants in `slot`:
     /// builds there select different features.
     Duplicated { slot: String, crates: usize },
@@ -1018,11 +1069,13 @@ mod tests {
                 command: Command::Check,
                 args: vec!["-p".into(), "a".into()],
                 rustflags: Vec::new(),
+                kept_target: None,
             },
             label: None,
             copy_to: None,
             rerun_all: false,
             exclusive: false,
+            urgent: false,
             optional: false,
             os: None,
             host: None,
@@ -1030,17 +1083,20 @@ mod tests {
         let text = serde_json::to_string(&request).unwrap();
         assert_eq!(
             text,
-            r#"{"type":"schedule_v2","directory":"/work","operation":{"command":"check","args":["-p","a"]}}"#
+            r#"{"type":"schedule_v3","directory":"/work","operation":{"command":"check","args":["-p","a"]}}"#
         );
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
-        assert_eq!(
-            serde_json::from_str::<Request>(&text.replace("schedule_v2", "schedule")).unwrap(),
-            request
-        );
+        for older in ["schedule_v2", "schedule"] {
+            assert_eq!(
+                serde_json::from_str::<Request>(&text.replace("schedule_v3", older)).unwrap(),
+                request
+            );
+        }
         let Request::Build(mut input) = request else {
             unreachable!()
         };
         input.exclusive = true;
+        input.urgent = true;
         let revision = RevisionRequest {
             project: "fixture".into(),
             revision: serde_json::from_value(serde_json::json!("abc")).unwrap(),
@@ -1051,10 +1107,11 @@ mod tests {
             copy_to: None,
             rerun_all: false,
             exclusive: true,
+            urgent: true,
             optional: false,
         };
         // The previous tags are the only ones an older daemon understands.
-        // Unknown fields alone cannot protect the isolation guarantee.
+        // Unknown fields alone cannot protect isolation or precedence.
         #[derive(Debug, Deserialize)]
         #[serde(tag = "type", rename_all = "snake_case")]
         enum PreviousRequest {
@@ -1062,6 +1119,10 @@ mod tests {
             Plan,
             BuildRevision,
             PlanRevision,
+            ScheduleV2,
+            PlanV2,
+            BuildRevisionV2,
+            PlanRevisionV2,
         }
         for request in [
             Request::Build(input.clone()),
@@ -1071,6 +1132,7 @@ mod tests {
         ] {
             let value = serde_json::to_value(&request).unwrap();
             assert_eq!(value["exclusive"], true);
+            assert_eq!(value["urgent"], true);
             assert!(serde_json::from_value::<PreviousRequest>(value.clone()).is_err());
             assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
         }

@@ -458,6 +458,7 @@ impl Connection {
                         copy_to: request.copy_to,
                         rerun_all: request.rerun_all,
                         exclusive: request.exclusive,
+                        urgent: request.urgent,
                         optional: request.optional,
                     })
                 });
@@ -542,6 +543,7 @@ impl Connection {
                                         copy_to: request.copy_to.clone(),
                                         rerun_all: request.rerun_all,
                                         exclusive: request.exclusive,
+                                        urgent: request.urgent,
                                         optional: request.optional,
                                     })
                                 })
@@ -563,6 +565,7 @@ impl Connection {
                                     copy_to: request.copy_to.clone(),
                                     rerun_all: request.rerun_all,
                                     exclusive: request.exclusive,
+                                    urgent: request.urgent,
                                     optional: request.optional,
                                 },
                                 requester,
@@ -684,6 +687,7 @@ impl Connection {
             copy_to: request.copy_to,
             rerun_all: request.rerun_all,
             exclusive: request.exclusive,
+            urgent: request.urgent,
             optional: request.optional,
         };
         self.submit(stream, reader, submission);
@@ -715,6 +719,7 @@ impl Connection {
             copy_to: request.copy_to,
             rerun_all: request.rerun_all,
             exclusive: request.exclusive,
+            urgent: request.urgent,
             optional: request.optional,
         };
         let pushing = format!(
@@ -864,6 +869,7 @@ impl Connection {
             copy_to: request.copy_to,
             rerun_all: request.rerun_all,
             exclusive: request.exclusive,
+            urgent: request.urgent,
             optional: request.optional,
         };
         self.submit(stream, reader, submission);
@@ -1343,8 +1349,9 @@ impl Daemon {
                 let logs = self.home.join("logs");
                 let log = BuildLog::create(&logs, log_name(start.job), &log_header(&start));
                 // Exclusive work has the host to itself, often to measure
-                // it, so it runs at the daemon's own priority.
-                let priority = if start.exclusive {
+                // it, and urgent work is what the host is for meanwhile, so
+                // both run at the daemon's own priority.
+                let priority = if start.exclusive || start.urgent {
                     config::Priority::Normal
                 } else {
                     self.config.priority
@@ -1538,14 +1545,17 @@ impl Run {
         self.lock().lease.as_ref().map_or(0, |lease| lease.in_use())
     }
 
-    /// Client withdrawal sends `SIGTERM`, then `SIGKILL` after a grace
-    /// period. Resource failures stop writes immediately with `SIGKILL`.
+    /// Client withdrawal and preemption send `SIGTERM`, then `SIGKILL`
+    /// after a grace period. Resource failures stop writes immediately with
+    /// `SIGKILL`, also when a graceful stop is under way.
     fn cancel(self: &Arc<Self>, reason: Stop) {
         let mut state = self.lock();
-        if state.stopped.is_some() {
-            return;
+        let graceful = matches!(reason, Stop::Withdrawn | Stop::Preempted);
+        match &state.stopped {
+            None => {}
+            Some(Stop::Withdrawn | Stop::Preempted) if !graceful => {}
+            Some(_) => return,
         }
-        let graceful = matches!(reason, Stop::Withdrawn);
         state.stopped = Some(reason);
         let Some(group) = state.group.clone().filter(|_| !state.exited) else {
             return;
@@ -1719,6 +1729,7 @@ impl Building {
                 .chain(["--no-run".to_owned()])
                 .collect(),
             rustflags: self.start.operation.rustflags.clone(),
+            kept_target: None,
         };
         let (status, compiled, products) = self.cargo(lease, &compile).map_err(failed)?;
         if !status.success() {
@@ -1827,11 +1838,16 @@ impl Building {
             Ok(own) => own,
             Err(reason) => return failed(reason),
         };
+        let target = match &self.start.operation.kept_target {
+            Some(name) => self.slot.kept_target(name),
+            None => own.target(),
+        };
         let command = run::command(
             &directory,
             &self.start.operation,
             &self.start.revision,
             &own,
+            &target,
             self.test_jobs,
         );
         let ran = self.execute(command, &[], Stream::Stdout);
@@ -1872,6 +1888,7 @@ impl Building {
             if let Some(reason) = &state.stopped {
                 return Err(match reason {
                     Stop::Withdrawn => format!("cancelled before {program} started"),
+                    Stop::Preempted => format!("preempted before {program} started"),
                     Stop::Failed(reason) => reason.clone(),
                 });
             }
@@ -2128,6 +2145,38 @@ mod tests {
         assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
         run.lock().exited = true;
         run.cancel(Stop::Withdrawn);
+        assert_eq!(
+            run.lock().stopped,
+            Some(Stop::Failed("free disk floor breached".into()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_resource_stop_during_preemption_kills_and_keeps_the_failure_reason() {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+        // A process that ignores SIGTERM, so only the kill ends it. It says
+        // when it ignores it.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; echo ignoring; exec sleep 60"])
+            .process_group(0)
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut ready = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+            &mut ready,
+        )
+        .unwrap();
+        assert_eq!(ready, "ignoring\n");
+        let run = Arc::new(Run::default());
+        run.lock().group = Some(Group(rustix::process::Pid::from_child(&child)));
+        run.cancel(Stop::Preempted);
+        assert_eq!(run.lock().stopped, Some(Stop::Preempted));
+        run.cancel(Stop::Failed("free disk floor breached".into()));
+        assert_eq!(child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        run.lock().exited = true;
         assert_eq!(
             run.lock().stopped,
             Some(Stop::Failed("free disk floor breached".into()))

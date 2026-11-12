@@ -104,6 +104,10 @@ pub(crate) struct Compilation {
     pub(crate) args: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) rustflags: Vec<String>,
+    /// A `run`'s kept target: runs into another kept target, or none, are
+    /// other compilations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) kept_target: Option<String>,
 }
 
 impl Compilation {
@@ -120,6 +124,7 @@ impl Compilation {
             command,
             args,
             rustflags: operation.rustflags.clone(),
+            kept_target: operation.kept_target.clone(),
         }
     }
 }
@@ -245,13 +250,21 @@ pub struct Operation {
     /// they change what is compiled, so they are part of the compilation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rustflags: Vec<String>,
+    /// For `run`: the name of a Cargo target directory its slot keeps
+    /// between runs, as the command's `CARGO_TARGET_DIR`, so Cargo it starts
+    /// compiles only what changed since the last run into it. A run without
+    /// one gets a fresh target that goes with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_target: Option<String>,
 }
 
 impl Operation {
     /// Checks that the arguments leave the slot's target directory,
     /// checkout, output format and parallelism to buildd. Arguments after
     /// `--` belong to rustc, Clippy or the test harness and are not checked.
-    /// A `run` names a program, and has no rustc to pass flags to.
+    /// A `run` names a program, and has no rustc to pass flags to. A kept
+    /// target belongs to a `run` and is named by one path component of
+    /// ASCII letters, digits, `.`, `_` and `-`, not starting with `.`.
     ///
     /// # Errors
     /// Names the first reserved argument, or what a `run` lacks.
@@ -263,7 +276,23 @@ impl Operation {
             if !self.rustflags.is_empty() {
                 return Err("run compiles nothing: it takes no rustc flags".into());
             }
+            if let Some(name) = &self.kept_target {
+                let valid = !name.is_empty()
+                    && !name.starts_with('.')
+                    && name
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte));
+                if !valid {
+                    return Err(format!(
+                        "`{name}` cannot name a kept target: use ASCII letters, digits, \
+                         `.`, `_` and `-`, not starting with `.`"
+                    ));
+                }
+            }
             return Ok(());
+        }
+        if self.kept_target.is_some() {
+            return Err("a kept target is a run's: Cargo builds use their slot's target".into());
         }
         for argument in self.args.iter().take_while(|argument| *argument != "--") {
             let reserved = RESERVED_OPTIONS.iter().any(|option| {
@@ -392,6 +421,9 @@ impl fmt::Display for Operation {
             write!(formatter, "RUSTFLAGS='{}' ", self.rustflags.join(" "))?;
         }
         formatter.write_str(self.command.as_str())?;
+        if let Some(name) = &self.kept_target {
+            write!(formatter, " --keep-target {name}")?;
+        }
         for argument in &self.args {
             write!(formatter, " {argument}")?;
         }
@@ -509,6 +541,7 @@ mod tests {
             command: Command::Test,
             args: args.iter().map(|argument| (*argument).to_owned()).collect(),
             rustflags: Vec::new(),
+            kept_target: None,
         }
     }
 
@@ -715,6 +748,7 @@ mod tests {
                     command,
                     args: args.iter().map(|argument| (*argument).to_owned()).collect(),
                     rustflags: Vec::new(),
+                    kept_target: None,
                 },
             )
         };
@@ -791,5 +825,36 @@ mod tests {
         );
         assert_eq!(run(&["make", "-j"]).to_string(), "run make -j");
         assert_eq!(run(&["make"]).merged(&run(&["make", "x"])), None);
+    }
+
+    #[test]
+    fn a_kept_target_is_a_runs_and_named_by_one_plain_component() {
+        let kept = |command: Command, name: &str| Operation {
+            command,
+            kept_target: Some(name.into()),
+            ..operation(&["make"])
+        };
+        for name in ["release", "app-1.2_x"] {
+            assert_eq!(kept(Command::Run, name).validate(), Ok(()), "{name}");
+        }
+        for name in ["", ".", "..", ".hidden", "a/b", "a b", "ü"] {
+            assert!(kept(Command::Run, name).validate().is_err(), "{name}");
+        }
+        assert!(kept(Command::Build, "release").validate().is_err());
+        // Runs into different kept targets, or none, are other compilations.
+        let compilation = |operation: &Operation| Compilation::new(Path::new(""), operation);
+        let plain = Operation {
+            command: Command::Run,
+            ..operation(&["make"])
+        };
+        assert_ne!(
+            compilation(&kept(Command::Run, "a")),
+            compilation(&kept(Command::Run, "b"))
+        );
+        assert_ne!(compilation(&kept(Command::Run, "a")), compilation(&plain));
+        assert_eq!(
+            kept(Command::Run, "a").to_string(),
+            "run --keep-target a make"
+        );
     }
 }

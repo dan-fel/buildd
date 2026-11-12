@@ -176,6 +176,13 @@ impl SlotDirectory {
         self.0.join("target")
     }
 
+    /// The Cargo target directory the slot keeps for runs into kept target
+    /// `name`: inside its own target, so measurement, disk admission and
+    /// eviction count it like the rest.
+    pub(crate) fn kept_target(&self, name: &str) -> PathBuf {
+        self.target().join(kept_unit(name))
+    }
+
     /// The tree the slot's checkout holds.
     pub(crate) fn tree(&self) -> Result<Revision, String> {
         let mut command = git::command(&self.source());
@@ -537,6 +544,17 @@ fn unit_hash(name: &str) -> Option<&str> {
 /// The directory of a target where tests keep files (`CARGO_TARGET_TMPDIR`).
 const TEST_FILES: &str = "tmp";
 
+/// The directory of a slot's target holding the Cargo target directories it
+/// keeps for runs. No Cargo profile or target triple starts with `.`.
+const KEPT: &str = ".kept";
+
+/// The unit key of kept target `name`, which is also its path in the slot's
+/// target. It is one unit: a run that needs it and finds it gone builds
+/// everything again, and eviction gives it up whole.
+pub(crate) fn kept_unit(name: &str) -> String {
+    format!("{KEPT}/{name}")
+}
+
 /// The profile directories under `target`, for the host and each target
 /// triple: `<target>/[<triple>/]<profile>`, each with the target-relative
 /// name used in unit keys.
@@ -562,7 +580,7 @@ fn profile_directories(target: &Path) -> Result<Vec<(PathBuf, String)>, String> 
             .file_name()
             .and_then(|name| name.to_str())
             .map(str::to_owned);
-        let Some(name) = name.filter(|name| name != TEST_FILES) else {
+        let Some(name) = name.filter(|name| name != TEST_FILES && name != KEPT) else {
             continue;
         };
         if real_directory(&entry) && is_profile(&entry) {
@@ -633,6 +651,21 @@ fn evictables(target: &Path) -> Result<Vec<Evictable>, String> {
                 paths,
                 kind: Kind::Unit(key),
                 written,
+                freeable: 0,
+                bytes: 0,
+            });
+        }
+    }
+    let kept = target.join(KEPT);
+    if real_directory(&kept) {
+        for path in read_directory(&kept)? {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            items.push(Evictable {
+                written: modified(&path)?,
+                kind: Kind::Unit(kept_unit(name)),
+                paths: vec![path],
                 freeable: 0,
                 bytes: 0,
             });
@@ -1039,6 +1072,39 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_target_is_one_unit_and_its_profiles_are_not_the_slots() {
+        let home = TempDir::new();
+        let slot = SlotDirectory::new(&home.0, Path::new("/repo/.git"), 0);
+        let kept = slot.kept_target("release");
+        assert_eq!(kept, slot.target().join(".kept/release"));
+        for name in [
+            "debug/deps/libapp-0123456789abcdef.rlib",
+            ".kept/release/aarch64-apple-darwin/release/deps/libapp-fedcba9876543210.rlib",
+            ".kept/release/aarch64-apple-darwin/release/app",
+        ] {
+            file(&slot.target().join(name), 1000);
+        }
+        let inventory = slot.inventory().unwrap();
+        assert_eq!(
+            listed(&inventory),
+            [
+                ("unit .kept/release".to_owned(), vec!["release".to_owned()]),
+                (
+                    "unit debug/0123456789abcdef".to_owned(),
+                    vec!["libapp-0123456789abcdef.rlib".to_owned()]
+                ),
+            ]
+        );
+        let item = inventory
+            .items
+            .iter()
+            .find(|item| item.kind == Kind::Unit(kept_unit("release")))
+            .unwrap();
+        assert!(item.freeable >= 2000, "the whole kept target goes with it");
+        assert!(inventory.total >= 3000);
+    }
+
+    #[test]
     fn an_item_frees_only_the_files_with_no_link_outside_it() {
         let home = TempDir::new();
         let slot = SlotDirectory::new(&home.0, Path::new("/repo/.git"), 0);
@@ -1263,6 +1329,7 @@ mod tests {
                         command: crate::cargo::Command::Test,
                         args: vec!["--lib".into()],
                         rustflags: Vec::new(),
+                        kept_target: None,
                     },
                 ),
                 at: 7,

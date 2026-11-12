@@ -2232,6 +2232,7 @@ mod tests {
                     command: crate::cargo::Command::Check,
                     args: Vec::new(),
                     rustflags: Vec::new(),
+                    kept_target: None,
                 },
             );
             scheduler.restore(

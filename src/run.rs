@@ -10,7 +10,9 @@
 //!   budget charges it for as it charges tests) and `BUILDD_OUT` (an empty
 //!   directory for its outputs). Cargo it starts builds with
 //!   `BUILDD_JOBS` jobs into a target of its own (`CARGO_TARGET_DIR`), which
-//!   is deleted afterwards: the slot's target is never the command's.
+//!   is deleted afterwards, or into the run's kept target, which its slot
+//!   keeps for the next run into it: the slot's own Cargo builds never use
+//!   the command's target.
 //! - **Outputs.** What it leaves in `BUILDD_OUT` is moved into the
 //!   request's directory to copy to once it succeeds, each entry replacing
 //!   one of the same name as a whole, and deleted otherwise.
@@ -50,8 +52,9 @@ impl RunDirectory {
         self.0.join("out")
     }
 
-    /// Cargo's target directory for Cargo the command starts.
-    fn target(&self) -> PathBuf {
+    /// Cargo's target directory for Cargo the command starts, when the run
+    /// keeps none.
+    pub(crate) fn target(&self) -> PathBuf {
         self.0.join("target")
     }
 }
@@ -65,13 +68,14 @@ impl Drop for RunDirectory {
 }
 
 /// The process of `operation`, a `run`, in `directory` of a slot's checkout
-/// of `tree`, using `jobs` cores and the directories of `run`, for
-/// [`crate::spawn::spawn`].
+/// of `tree`, using `jobs` cores, the outputs directory of `run` and Cargo
+/// target `target`, for [`crate::spawn::spawn`].
 pub(crate) fn command(
     directory: &Path,
     operation: &Operation,
     tree: &Revision,
     run: &RunDirectory,
+    target: &Path,
     jobs: usize,
 ) -> std::process::Command {
     let (program, args) = operation
@@ -91,7 +95,7 @@ pub(crate) fn command(
         .env("BUILDD_TREE", tree.to_string())
         .env("BUILDD_JOBS", jobs.to_string())
         .env("BUILDD_OUT", run.out())
-        .env("CARGO_TARGET_DIR", run.target())
+        .env("CARGO_TARGET_DIR", target)
         .env("CARGO_BUILD_JOBS", jobs.to_string())
         .env_remove("CARGO_BUILD_TARGET_DIR")
         .env_remove("CARGO_MAKEFLAGS");
@@ -111,6 +115,7 @@ mod tests {
             command: Command::Run,
             args: args.iter().map(|argument| (*argument).to_owned()).collect(),
             rustflags: Vec::new(),
+            kept_target: None,
         }
     }
 
@@ -136,6 +141,7 @@ mod tests {
             ]),
             &tree,
             &directory,
+            &directory.target(),
             3,
         )
         .output()
@@ -163,6 +169,7 @@ mod tests {
             &run(&["./tools/hello.sh"]),
             &tree,
             &directory,
+            &directory.target(),
             1,
         )
         .output()

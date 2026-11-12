@@ -160,6 +160,7 @@ mod tests {
                     command: Command::Nextest,
                     args: vec!["--workspace".into()],
                     rustflags: Vec::new(),
+                    kept_target: None,
                 },
                 revision: serde_json::from_value(serde_json::Value::String(tree.into())).unwrap(),
                 outcome: Outcome::Exited { code },

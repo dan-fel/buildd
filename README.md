@@ -74,6 +74,7 @@ command = "bash -lc 'buildd serve'"
 buildd test --os linux --workspace     # choose a Linux host
 buildd test --host pc -p my-crate      # choose a specific host
 buildd run --host pc --exclusive -- ./benchmark.sh
+buildd run --host pc --urgent --keep-target release -- ./release.sh
 ```
 
 buildd transfers the snapshot with Git over SSH and streams results back.
@@ -82,8 +83,18 @@ buildd chooses among enabled hosts using load and cache reuse. Use
 `buildd hosts disable local` to send new builds elsewhere.
 
 `--exclusive` waits for existing builds, then runs alone among all work
-managed by that host's daemon. `run` executes any command on the same
-snapshot a Cargo build would use.
+managed by that host's daemon. `--urgent` does not wait: it goes ahead of
+every other build on the host, stops the ones running there and queues
+them again at their places, and starts nothing else until urgent work is
+done. Their clients hear that they were stopped and see them start over.
+
+`run` executes any command on the same snapshot a Cargo build would use.
+Cargo it starts gets a fresh target that goes with the run, or with
+`--keep-target NAME` a target its slot keeps between runs into `NAME`, so a
+release script compiles only what changed since its last run. Such a run
+returns to the slot that keeps its target and waits for it while it is
+busy; the kept target counts toward the slot's disk and is evicted whole
+when it is the least recently used.
 
 A Windows machine can build for the others, with `os = "windows"` and `command = "buildd serve"`. Its daemon sends nothing on to other machines, and a cancelled build stops at once, without the grace period Unix builds get.
 
@@ -109,7 +120,7 @@ starts run in the utility QoS class on macOS, and at nice 10 with
 `SCHED_BATCH` and the lowest best-effort I/O priority on Linux. Set
 `priority = "normal"` in a host's `config.toml` to build at the daemon's own
 priority. `--exclusive` work always runs at the daemon's own priority, so
-measurements are not slowed or skewed.
+measurements are not slowed or skewed, and so does `--urgent` work.
 
 - Files ignored by Git are omitted unless already tracked. Generated inputs
   must be tracked or created during the build.

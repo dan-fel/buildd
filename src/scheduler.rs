@@ -29,9 +29,19 @@
 //!   there sooner than the idle slot compiles its share cold, as recent
 //!   builds' wall times grew with the units they compiled. Without
 //!   estimates it never waits.
-//! - **Queue order.** The shortest expected build first, less the time it
-//!   has waited, so short builds go ahead of long ones and a long one goes
-//!   once it has waited its own length.
+//! - **Kept targets.** A `run` into a kept target goes to the slot of its
+//!   repository that keeps it, and waits for that slot while it is busy:
+//!   anywhere else it would build from scratch. A kept target is one
+//!   compiled unit of the slot, so its use, persistence and eviction follow
+//!   the rules for units. Without a slot keeping it, it is placed like
+//!   any build and kept where it ran.
+//! - **Urgency.** Urgent work goes ahead of every other build. While it is
+//!   queued or running, every other running build is stopped and queued
+//!   again at its place, its clients told, and no other build starts. A
+//!   stopped build's time and use tell nothing and are not learned from.
+//! - **Queue order.** Urgent work first, then the shortest expected build,
+//!   less the time it has waited, so short builds go ahead of long ones and
+//!   a long one goes once it has waited its own length.
 //!   It gets a new slot only when every slot of its repository runs a build,
 //!   so slot directories are created only when builds of a repository run
 //!   concurrently.
@@ -76,7 +86,7 @@ use crate::protocol::{
     Wait,
 };
 use crate::slot::{
-    CompilationRun, DiskUse, Evictable, Inventory, Kind, LastUse, SlotRecord, slot_name,
+    CompilationRun, DiskUse, Evictable, Inventory, Kind, LastUse, SlotRecord, kept_unit, slot_name,
 };
 use crate::snapshot::{Revision, Source};
 
@@ -134,6 +144,9 @@ pub(crate) struct Submission {
     pub(crate) rerun_all: bool,
     /// Run alone on this host, across repositories.
     pub(crate) exclusive: bool,
+    /// Go ahead of every other build: see
+    /// [`crate::protocol::BuildRequest::urgent`].
+    pub(crate) urgent: bool,
     /// Optional work: see [`crate::protocol::BuildRequest::optional`].
     pub(crate) optional: bool,
 }
@@ -165,10 +178,13 @@ pub(crate) enum Effect {
 }
 
 /// Why a process group is stopped. Resource failures remain visible to
-/// callers, while a disconnected client has no caller left to notify.
+/// callers, while a disconnected client has no caller left to notify, and a
+/// preempted build runs again.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Stop {
     Withdrawn,
+    /// Urgent work needs the host.
+    Preempted,
     Failed(String),
 }
 
@@ -204,6 +220,8 @@ pub(crate) struct Start {
     pub(crate) copy_to: Option<PathBuf>,
     /// It has the host to itself.
     pub(crate) exclusive: bool,
+    /// Urgent work, which nothing else runs beside.
+    pub(crate) urgent: bool,
     /// Who asked, for its log.
     pub(crate) who: Vec<String>,
     /// The test binaries that passed in the slot, which a run of every test
@@ -235,6 +253,7 @@ struct Job {
     copy_to: Option<PathBuf>,
     rerun_all: bool,
     exclusive: bool,
+    urgent: bool,
     waiters: Vec<Waiter>,
     /// The job's place in the queue: the earliest submission it carries.
     order: u64,
@@ -265,6 +284,9 @@ enum State {
         /// Cargo succeeded and its executables are being copied out.
         copying: bool,
         cancelled: bool,
+        /// Urgent work stopped it: once it exits it is queued again, unless
+        /// nobody waits for it any more.
+        preempted: bool,
         /// Measured peak, or None while learning under the host's reservation.
         memory: Option<u64>,
         /// Free disk reserved for its output: what it was expected to add.
@@ -590,6 +612,7 @@ impl Job {
             && self.copy_to == submission.copy_to
             && self.rerun_all == submission.rerun_all
             && self.exclusive == submission.exclusive
+            && self.urgent == submission.urgent
     }
 
     fn queued(&self) -> bool {
@@ -761,6 +784,7 @@ impl<D: Distance> Scheduler<D> {
             copy_to,
             rerun_all,
             exclusive,
+            urgent,
             optional,
         } = submission;
         assert!(!self.waiting.contains_key(&waiter), "a waiter submits once");
@@ -824,6 +848,7 @@ impl<D: Distance> Scheduler<D> {
                     copy_to,
                     rerun_all,
                     exclusive,
+                    urgent,
                     waiters: Vec::new(),
                     order,
                     state: State::Queued,
@@ -866,8 +891,12 @@ impl<D: Distance> Scheduler<D> {
     /// What a waiter joining job `id` is told first.
     fn greeting(&self, id: JobId, waiter: WaiterId) -> Vec<Effect> {
         let job = &self.jobs[&id];
+        // A build stopped for urgent work runs again from the start.
         match job.state {
-            State::Queued => std::iter::once(Message::Queued {
+            State::Queued
+            | State::Running {
+                preempted: true, ..
+            } => std::iter::once(Message::Queued {
                 revision: job.revision.clone(),
             })
             .chain(job.wait.clone().map(|wait| Message::Waiting { wait }))
@@ -932,8 +961,9 @@ impl<D: Distance> Scheduler<D> {
     /// A line of output of running job `id`.
     pub(crate) fn output(&mut self, id: JobId, message: Message) -> Vec<Effect> {
         // Output of a process that escaped its build's process group can
-        // arrive after the build ended; nobody waits for it.
-        let Some(job) = self.jobs.get_mut(&id) else {
+        // arrive after the build ended, or after its preempted run ended and
+        // it was queued again; nobody waits for it.
+        let Some(job) = self.jobs.get_mut(&id).filter(|job| !job.queued()) else {
             return Vec::new();
         };
         let effects = job.send_all(&message).collect();
@@ -945,7 +975,7 @@ impl<D: Distance> Scheduler<D> {
     /// when `fresh`, as compiled `unit` when its files name one.
     pub(crate) fn crate_built(&mut self, id: JobId, fresh: bool, unit: Option<String>) {
         // Like output, a report can arrive after the build ended.
-        if let Some(job) = self.jobs.get_mut(&id) {
+        if let Some(job) = self.jobs.get_mut(&id).filter(|job| !job.queued()) {
             if fresh {
                 job.fresh += 1;
             } else {
@@ -1026,12 +1056,13 @@ impl<D: Distance> Scheduler<D> {
 
     /// Running job `id` used compiled `unit`, such as a build script's output.
     pub(crate) fn unit_used(&mut self, id: JobId, unit: String) {
-        // Like output, a report can arrive after the build ended.
+        // Like output, a report can arrive after the build ended, or after
+        // its preempted run ended and it was queued again.
         let Some(job) = self.jobs.get_mut(&id) else {
             return;
         };
         let State::Running { slot, .. } = job.state else {
-            panic!("only running jobs use units");
+            return;
         };
         let place = job.units.len();
         job.units.entry(unit.clone()).or_insert(place);
@@ -1057,11 +1088,17 @@ impl<D: Distance> Scheduler<D> {
             slot,
             started,
             testing_at,
+            cancelled,
+            preempted,
             ..
         } = job.state
         else {
             panic!("only running jobs exit");
         };
+        // A build stopped for urgent work runs again for whoever still
+        // waits, unless a resource failure stopped it too; what its stopped
+        // run did tells nothing.
+        let requeue = preempted && !cancelled && !job.waiters.is_empty();
         let test_ms = testing_at
             .filter(|_| job.operation.command.runs_tests())
             .map(|testing_at| millis(testing_at.elapsed()));
@@ -1078,7 +1115,7 @@ impl<D: Distance> Scheduler<D> {
         // Cargo ran to its end, also when the job's own crates did not
         // compile; a cancelled or killed build tells less.
         let build_ms = millis(started.elapsed());
-        if let Outcome::Exited { code } = outcome {
+        if !preempted && let Outcome::Exited { code } = outcome {
             entry.ran(
                 compilation,
                 std::mem::take(&mut job.units).into_keys().collect(),
@@ -1087,8 +1124,9 @@ impl<D: Distance> Scheduler<D> {
                 usage,
             );
         }
-        // What a killed or cancelled build added says little about the next.
-        if !matches!(outcome, Outcome::Exited { .. }) {
+        // What a killed, cancelled or preempted build added says little
+        // about the next.
+        if preempted || !matches!(outcome, Outcome::Exited { .. }) {
             entry.growing = None;
         }
         let persist = entry.persist();
@@ -1098,7 +1136,8 @@ impl<D: Distance> Scheduler<D> {
         // How compile time grows with units here, for weighing cold builds.
         // A cancelled or killed build's time says nothing, and neither does
         // a command of the client's own, which compiles nothing.
-        if let Outcome::Exited { .. } = outcome
+        if !preempted
+            && let Outcome::Exited { .. } = outcome
             && job.operation.command.uses_cargo()
         {
             let compile_ms = build_ms - test_ms.unwrap_or(0).min(build_ms);
@@ -1114,6 +1153,22 @@ impl<D: Distance> Scheduler<D> {
             build_ms,
             test_ms,
         });
+        if requeue {
+            let mut effects = vec![persist];
+            if entry.unmeasured >= MEASURE_DUE {
+                effects.push(self.measure(slot));
+            }
+            job.state = State::Queued;
+            job.output.clear();
+            job.units.clear();
+            job.compiled = 0;
+            job.fresh = 0;
+            job.skipped = 0;
+            job.wait = None;
+            self.jobs.insert(id, job);
+            effects.extend(self.start_ready());
+            return effects;
+        }
         let mut effects = vec![Effect::Report(EventKind::Finished {
             slot: slot_name(&entry.repository, entry.index),
             who: job.who(),
@@ -1540,6 +1595,38 @@ impl<D: Distance> Scheduler<D> {
                 }
             }
         }
+        // Urgent work has the host: every other running build stops, and is
+        // queued again once it exits.
+        let urgent = self.urgent();
+        if urgent {
+            for (id, job) in &mut self.jobs {
+                if job.urgent {
+                    continue;
+                }
+                let State::Running {
+                    slot,
+                    cancelled: false,
+                    preempted: preempted @ false,
+                    ..
+                } = &mut job.state
+                else {
+                    continue;
+                };
+                *preempted = true;
+                let name = slot_name(&self.slots[*slot].repository, self.slots[*slot].index);
+                effects.push(Effect::Cancel {
+                    job: *id,
+                    reason: Stop::Preempted,
+                });
+                effects.extend(job.send_all(&Message::Preempted { slot: name.clone() }));
+                effects.push(Effect::Report(EventKind::Preempted {
+                    slot: name,
+                    who: job.who(),
+                    operation: job.operation.clone(),
+                    revision: job.revision.clone(),
+                }));
+            }
+        }
         let mut waits = HashMap::new();
         self.disk_wait = self.keep_disk(None, &mut effects);
         if let Some(wait) = self.disk_wait.clone() {
@@ -1577,6 +1664,12 @@ impl<D: Distance> Scheduler<D> {
         // Why the builds this pass does not reach wait.
         let mut rest = None;
         for id in self.queue_order() {
+            // Urgent work goes first in the queue; nothing else starts
+            // beside it.
+            if urgent && !self.jobs[&id].urgent {
+                rest = Some(Wait::Urgent);
+                break;
+            }
             let busy = self.slots.iter().filter(|slot| slot.busy()).count();
             if busy >= self.capacity {
                 rest = Some(Wait::Slot);
@@ -1619,6 +1712,16 @@ impl<D: Distance> Scheduler<D> {
                 Placement::Create => (None, false),
                 Placement::Wait => {
                     waits.insert(id, Wait::Slot);
+                    continue;
+                }
+                Placement::Kept { slot } => {
+                    let slot = &self.slots[slot];
+                    waits.insert(
+                        id,
+                        Wait::Kept {
+                            slot: slot_name(&slot.repository, slot.index),
+                        },
+                    );
                     continue;
                 }
                 Placement::Hold { hold, slot } => {
@@ -1678,6 +1781,7 @@ impl<D: Distance> Scheduler<D> {
                 testing_at: None,
                 copying: false,
                 cancelled: false,
+                preempted: false,
                 memory,
                 disk: growth.bytes,
             };
@@ -1705,6 +1809,7 @@ impl<D: Distance> Scheduler<D> {
                 operation: job.operation.clone(),
                 copy_to: job.copy_to.clone(),
                 exclusive: job.exclusive,
+                urgent: job.urgent,
                 who: job.who(),
                 passed: if job.operation.runs_every_test() && !job.rerun_all {
                     self.slots[slot].passed.clone()
@@ -1712,10 +1817,20 @@ impl<D: Distance> Scheduler<D> {
                     Vec::new()
                 },
             }));
+            // The slot keeps the run's target from now on.
+            if let Some(name) = job.operation.kept_target.clone() {
+                self.unit_used(id, kept_unit(&name));
+            }
         }
         if let Some(rest) = rest {
-            for (id, _) in self.jobs.iter().filter(|(_, job)| job.queued()) {
-                waits.entry(*id).or_insert_with(|| rest.clone());
+            for (id, job) in self.jobs.iter().filter(|(_, job)| job.queued()) {
+                waits.entry(*id).or_insert_with(|| {
+                    if urgent && !job.urgent {
+                        Wait::Urgent
+                    } else {
+                        rest.clone()
+                    }
+                });
             }
         }
         // A later build may have taken the last idle slot after earlier
@@ -1914,9 +2029,15 @@ impl<D: Distance> Scheduler<D> {
         })
     }
 
-    /// The queued jobs, the one to start first first: shortest expected
-    /// build minus time waited, so short builds go ahead and a long one goes
-    /// once it has waited its own length; then submission order.
+    /// Whether urgent work is queued or running, and not withdrawn.
+    fn urgent(&self) -> bool {
+        self.jobs.values().any(|job| job.urgent && !job.cancelled())
+    }
+
+    /// The queued jobs, the one to start first first: urgent work, then the
+    /// shortest expected build minus time waited, so short builds go ahead
+    /// and a long one goes once it has waited its own length; then
+    /// submission order.
     fn queue_order(&self) -> Vec<JobId> {
         let barriers = self
             .jobs
@@ -1944,6 +2065,7 @@ impl<D: Distance> Scheduler<D> {
                     .min()
                     .unwrap_or(u64::MAX);
                 (
+                    !job.urgent,
                     job.optional(),
                     barrier,
                     job.exclusive,
@@ -2145,6 +2267,7 @@ impl<D: Distance> Scheduler<D> {
         let State::Running {
             started,
             cancelled: false,
+            preempted: false,
             ..
         } = job.state
         else {
@@ -2179,6 +2302,16 @@ impl<D: Distance> Scheduler<D> {
             }
         } else if self.jobs.values().any(|job| job.exclusive) {
             notes.push("exclusive work holds admission for later builds on this host".into());
+        }
+        if submission.urgent {
+            if self.jobs.values().any(|job| !job.queued() && !job.urgent) {
+                notes.push(
+                    "urgent work stops the running builds on this host and queues them again"
+                        .into(),
+                );
+            }
+        } else if self.urgent() {
+            notes.push("urgent work holds admission for other builds on this host".into());
         }
         if self.slots.iter().filter(|slot| slot.busy()).count() >= self.capacity {
             notes.push("all concurrent build capacity is occupied".into());
@@ -2367,6 +2500,25 @@ impl<D: Distance> Scheduler<D> {
         let revision = job.revision.clone();
         let compilation = Compilation::of(job);
         let optional = job.optional();
+        // Anywhere but the slot that keeps it, a run into a kept target
+        // builds from scratch: it goes there, or waits for it.
+        if let Some(name) = &job.operation.kept_target {
+            let unit = kept_unit(name);
+            let keeper = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.repository == repository)
+                .filter_map(|(index, slot)| Some((slot.units.get(&unit)?.at, index)))
+                .max();
+            if let Some((_, slot)) = keeper {
+                return if self.slots[slot].busy() {
+                    Placement::Kept { slot }
+                } else {
+                    Placement::Start { slot, warm: true }
+                };
+            }
+        }
         let plans = self.slot_plans(&repository, &revision, &compilation, false);
         if let Some((index, plan)) = plans.iter().find(|(_, plan)| plan.available) {
             let work = plan
@@ -2509,6 +2661,7 @@ impl<D: Distance> Scheduler<D> {
                         testing_at,
                         copying,
                         cancelled,
+                        preempted,
                         ..
                     } = job.state
                     else {
@@ -2522,7 +2675,9 @@ impl<D: Distance> Scheduler<D> {
                         compiled: job.compiled,
                         fresh: job.fresh,
                         cancelled,
+                        preempted,
                         exclusive: job.exclusive,
+                        urgent: job.urgent,
                         tokens,
                         phase: if copying {
                             Phase::Copying
@@ -2550,6 +2705,7 @@ impl<D: Distance> Scheduler<D> {
                     who: job.who(),
                     waited_ms: job.waited_ms(),
                     exclusive: job.exclusive,
+                    urgent: job.urgent,
                     estimate_ms: self.estimate(job),
                     wait: job.wait.clone(),
                 }
@@ -2572,6 +2728,10 @@ enum Placement {
     /// It waits for busy slot `slot` although one is idle.
     Hold {
         hold: Hold,
+        slot: usize,
+    },
+    /// It waits for busy slot `slot`, which keeps its run's target.
+    Kept {
         slot: usize,
     },
 }
@@ -2724,6 +2884,7 @@ mod tests {
             command: Command::Check,
             args: Vec::new(),
             rustflags: Vec::new(),
+            kept_target: None,
         }
     }
 
@@ -2746,6 +2907,7 @@ mod tests {
             copy_to: None,
             rerun_all: false,
             exclusive: false,
+            urgent: false,
             optional: false,
         })
     }
@@ -2766,11 +2928,13 @@ mod tests {
                 command,
                 args: args.iter().map(|argument| (*argument).to_owned()).collect(),
                 rustflags: Vec::new(),
+                kept_target: None,
             },
             label: None,
             copy_to: None,
             rerun_all: false,
             exclusive: false,
+            urgent: false,
             optional: false,
         })
     }
@@ -2790,6 +2954,7 @@ mod tests {
             copy_to: None,
             rerun_all: false,
             exclusive: false,
+            urgent: false,
             optional: true,
         })
     }
@@ -2851,6 +3016,7 @@ mod tests {
                 copy_to: None,
                 rerun_all: false,
                 exclusive: false,
+                urgent: false,
                 optional,
             });
             assert_eq!(starts(&effects).len(), usize::from(!optional));
@@ -3121,6 +3287,7 @@ mod tests {
                 copy_to: None,
                 rerun_all: false,
                 exclusive,
+                urgent: false,
                 optional: false,
             }
         }
@@ -3353,6 +3520,7 @@ mod tests {
             copy_to: copy_to.map(PathBuf::from),
             rerun_all: false,
             exclusive: false,
+            urgent: false,
             optional: false,
         };
         let first = scheduler.submit(request(1, Some("/out"), &[]));
@@ -3629,6 +3797,7 @@ mod tests {
             copy_to: None,
             rerun_all: false,
             exclusive: false,
+            urgent: false,
             optional: false,
         });
         assert!(starts(&waiting).is_empty());
@@ -4122,6 +4291,7 @@ mod tests {
             copy_to: None,
             rerun_all: false,
             exclusive: false,
+            urgent: false,
             optional: false,
         });
         assert_eq!(starts(&other).len(), 1);
@@ -4199,6 +4369,7 @@ mod tests {
                                 command,
                                 args: Vec::new(),
                                 rustflags: Vec::new(),
+                                kept_target: None,
                             },
                         ),
                         at,
@@ -4248,6 +4419,7 @@ mod tests {
                 copy_to: None,
                 rerun_all: false,
                 exclusive: false,
+                urgent: false,
                 optional: false,
             };
             let (slots, queue) = scheduler.status(|_| 1);
@@ -4669,6 +4841,7 @@ mod tests {
             command: Command::Nextest,
             args: vec!["-p".into(), "small".into()],
             rustflags: Vec::new(),
+            kept_target: None,
         };
         assert_eq!(
             scheduler.forecast_memory(Path::new("/repo/.git"), Path::new(""), &operation),
@@ -4823,6 +4996,7 @@ mod tests {
             command: Command::Run,
             args: vec!["make".into()],
             rustflags: Vec::new(),
+            kept_target: None,
         };
         assert_eq!(
             scheduler.forecast_memory(Path::new("/repo/.git"), Path::new(""), &operation),
@@ -5041,6 +5215,7 @@ mod tests {
                     command: Command::Nextest,
                     args: Vec::new(),
                     rustflags: Vec::new(),
+                    kept_target: None,
                 }
             ),
             Some(8)
@@ -5448,6 +5623,7 @@ mod tests {
             copy_to: None,
             rerun_all: false,
             exclusive: false,
+            urgent: false,
             optional: false,
         });
         let [(job, ..)] = starts(&first)[..] else {
@@ -5680,5 +5856,273 @@ mod tests {
             reports(&done)[..],
             [EventKind::Evicted { units: 1, .. }]
         ));
+    }
+
+    mod urgent {
+        use super::*;
+
+        fn request(waiter: u64, worktree: &str, tree: &str, urgent: bool) -> Submission {
+            Submission {
+                waiter: WaiterId(waiter),
+                source: source(worktree),
+                revision: revision(tree),
+                operation: check(),
+                label: None,
+                copy_to: None,
+                rerun_all: false,
+                exclusive: false,
+                urgent,
+                optional: false,
+            }
+        }
+
+        fn preempted(effects: &[Effect]) -> Vec<JobId> {
+            let mut jobs = effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Effect::Cancel {
+                        job,
+                        reason: Stop::Preempted,
+                    } => Some(*job),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            jobs.sort();
+            jobs
+        }
+
+        fn told(effects: &[Effect], to: u64, what: fn(&Message) -> bool) -> bool {
+            effects.iter().any(|effect| {
+                matches!(effect, Effect::Send { waiter, message } if *waiter == WaiterId(to) && what(message))
+            })
+        }
+
+        fn stopped() -> Outcome {
+            Outcome::Signaled { signal: 15 }
+        }
+
+        #[test]
+        fn urgent_work_stops_running_builds_which_run_again_after_it() {
+            let mut scheduler = scheduler(2);
+            scheduler.unmeasured_memory = Some(1);
+            let first = starts(&scheduler.submit(request(1, "/a", "a1", false)))[0].0;
+            let second = starts(&scheduler.submit(request(2, "/b", "b1", false)))[0].0;
+            assert!(starts(&scheduler.submit(request(3, "/c", "c1", false))).is_empty());
+            let urgent = scheduler.submit(request(4, "/d", "d1", true));
+            assert!(starts(&urgent).is_empty(), "both slots are still busy");
+            assert_eq!(preempted(&urgent), [first, second]);
+            assert!(told(&urgent, 1, |message| matches!(
+                message,
+                Message::Preempted { .. }
+            )));
+            assert_eq!(
+                reports(&urgent)
+                    .iter()
+                    .filter(|kind| matches!(kind, EventKind::Preempted { .. }))
+                    .count(),
+                2
+            );
+            let (slots, queue) = scheduler.status(|_| 0);
+            assert!(
+                slots
+                    .iter()
+                    .filter_map(|slot| slot.build.as_ref())
+                    .all(|build| build.preempted)
+            );
+            assert!(queue[0].urgent, "urgent work is first in line");
+            assert_eq!(queue[1].wait, Some(Wait::Urgent));
+            // Stopping again changes nothing.
+            assert!(preempted(&scheduler.maintain()).is_empty());
+
+            // A stopped build is queued again, not finished, and urgent
+            // work takes its slot.
+            let next = scheduler.exited(first, &stopped(), None, BuildReport::default());
+            assert!(!told(&next, 1, Message::is_final));
+            // What the stopped run did taught its slot nothing.
+            assert!(
+                scheduler
+                    .slots
+                    .iter()
+                    .all(|slot| slot.compilations.is_empty())
+            );
+            assert!(
+                !reports(&next)
+                    .iter()
+                    .any(|kind| matches!(kind, EventKind::Finished { .. }))
+            );
+            let next = complete_measurements(&mut scheduler, next);
+            let [(running, _, ref tree)] = starts(&next)[..] else {
+                panic!("{next:?}");
+            };
+            assert_eq!(tree, "d1");
+            // Nothing else starts beside it, not even in a free slot.
+            let next = scheduler.exited(second, &stopped(), None, BuildReport::default());
+            let next = complete_measurements(&mut scheduler, next);
+            assert!(starts(&next).is_empty(), "{next:?}");
+            let (_, queue) = scheduler.status(|_| 0);
+            assert!(queue.iter().all(|build| build.wait == Some(Wait::Urgent)));
+
+            // The stopped builds run again at their places, ahead of the
+            // build queued after them.
+            let next = scheduler.exited(running, &ok(), None, BuildReport::default());
+            let next = complete_measurements(&mut scheduler, next);
+            let mut again = starts(&next)
+                .into_iter()
+                .map(|(job, _, tree)| (job, tree))
+                .collect::<Vec<_>>();
+            again.sort();
+            assert_eq!(again, [(first, "a1".to_owned()), (second, "b1".to_owned())]);
+            assert!(told(&next, 1, |message| matches!(
+                message,
+                Message::Started { .. }
+            )));
+        }
+
+        #[test]
+        fn a_stopped_build_nobody_waits_for_is_dropped_and_one_joined_is_queued() {
+            let mut scheduler = scheduler(1);
+            scheduler.unmeasured_memory = Some(1);
+            let first = starts(&scheduler.submit(request(1, "/a", "a1", false)))[0].0;
+            let second = starts(&scheduler.submit(request(2, "/b", "b1", false)));
+            assert!(second.is_empty());
+            scheduler.submit(request(3, "/c", "c1", true));
+            // Joining the build being stopped is joining a queued build.
+            let joined = scheduler.submit(request(4, "/a", "a1", false));
+            assert!(told(&joined, 4, |message| matches!(
+                message,
+                Message::Queued { .. }
+            )));
+            scheduler.withdraw(WaiterId(1));
+            scheduler.withdraw(WaiterId(4));
+            let next = scheduler.exited(first, &stopped(), None, BuildReport::default());
+            let next = complete_measurements(&mut scheduler, next);
+            let [(urgent, _, ref tree)] = starts(&next)[..] else {
+                panic!("{next:?}");
+            };
+            assert_eq!(tree, "c1");
+            let next = scheduler.exited(urgent, &ok(), None, BuildReport::default());
+            let next = complete_measurements(&mut scheduler, next);
+            let [(_, _, ref tree)] = starts(&next)[..] else {
+                panic!("only the build still waited for runs: {next:?}");
+            };
+            assert_eq!(tree, "b1");
+        }
+
+        #[test]
+        fn a_resource_failure_during_preemption_finishes_the_build() {
+            let mut scheduler = scheduler(1);
+            scheduler.unmeasured_memory = Some(1);
+            let first = starts(&scheduler.submit(request(1, "/a", "a1", false)))[0].0;
+            scheduler.submit(request(2, "/b", "b1", true));
+            scheduler.min_free = 10;
+            scheduler.observe_disk(Some(1));
+            let failed = scheduler.maintain();
+            assert!(failed.iter().any(|effect| matches!(
+                effect,
+                Effect::Cancel { job, reason: Stop::Failed(_) } if *job == first
+            )));
+            scheduler.observe_disk(Some(u64::MAX));
+            let failure = Outcome::Failed {
+                reason: "free disk floor breached".into(),
+            };
+            let next = scheduler.exited(first, &failure, None, BuildReport::default());
+            assert!(told(&next, 1, Message::is_final));
+        }
+    }
+
+    mod kept {
+        use super::*;
+
+        fn submission(waiter: u64, worktree: &str, tree: &str, kept: Option<&str>) -> Submission {
+            Submission {
+                waiter: WaiterId(waiter),
+                source: source(worktree),
+                revision: revision(tree),
+                operation: match kept {
+                    Some(name) => Operation {
+                        command: Command::Run,
+                        args: vec!["release.sh".into()],
+                        rustflags: Vec::new(),
+                        kept_target: Some(name.into()),
+                    },
+                    None => check(),
+                },
+                label: None,
+                copy_to: None,
+                rerun_all: false,
+                exclusive: false,
+                urgent: false,
+                optional: false,
+            }
+        }
+
+        #[test]
+        fn runs_into_a_kept_target_go_to_its_slot_and_wait_for_it() {
+            let mut scheduler = scheduler(2);
+            scheduler.unmeasured_memory = Some(1);
+            // An ordinary build holds one slot; the first run into the kept
+            // target takes the other and keeps its target there.
+            let ordinary = starts(&scheduler.submit(submission(1, "/a", "a1", None)))[0].0;
+            let effects = scheduler.submit(submission(2, "/b", "b1", Some("release")));
+            let [(run, keeper, _)] = starts(&effects)[..] else {
+                panic!("{effects:?}");
+            };
+            let unit = kept_unit("release");
+            let holder = scheduler
+                .slots
+                .iter()
+                .position(|slot| slot.units.contains_key(&unit))
+                .expect("the slot keeps the target from the start");
+            assert_eq!(scheduler.slots[holder].index, keeper);
+            for job in [run, ordinary] {
+                let effects = scheduler.exited(job, &ok(), None, BuildReport::default());
+                complete_measurements(&mut scheduler, effects);
+            }
+
+            // With both slots busy, the next run waits for the keeper, and
+            // a free other slot does not take it.
+            let mut submit = |submission: Submission| {
+                let effects = scheduler.submit(submission);
+                complete_measurements(&mut scheduler, effects)
+            };
+            let first = starts(&submit(submission(3, "/a", "a2", None))).remove(0);
+            let second = starts(&submit(submission(4, "/c", "c1", None))).remove(0);
+            let waiting = submit(submission(5, "/b", "b2", Some("release")));
+            assert!(starts(&waiting).is_empty());
+            let (in_keeper, elsewhere) = if first.1 == keeper {
+                (first.0, second.0)
+            } else {
+                (second.0, first.0)
+            };
+            let next = scheduler.exited(elsewhere, &ok(), None, BuildReport::default());
+            let next = complete_measurements(&mut scheduler, next);
+            assert!(starts(&next).is_empty(), "{next:?}");
+            let name = slot_name(&scheduler.slots[holder].repository, keeper);
+            let (_, queue) = scheduler.status(|_| 0);
+            assert_eq!(queue[0].wait, Some(Wait::Kept { slot: name }));
+            let next = scheduler.exited(in_keeper, &ok(), None, BuildReport::default());
+            let next = complete_measurements(&mut scheduler, next);
+            let [(_, slot, ref tree)] = starts(&next)[..] else {
+                panic!("{next:?}");
+            };
+            assert_eq!((slot, tree.as_str()), (keeper, "b2"));
+        }
+
+        #[test]
+        fn an_evicted_kept_target_is_forgotten_and_placed_anew() {
+            let mut scheduler = scheduler(1);
+            scheduler.unmeasured_memory = Some(1);
+            let effects = scheduler.submit(submission(1, "/b", "b1", Some("release")));
+            let [(run, _, _)] = starts(&effects)[..] else {
+                panic!("{effects:?}");
+            };
+            scheduler.exited(run, &ok(), None, BuildReport::default());
+            let unit = kept_unit("release");
+            assert!(scheduler.slots[0].units.contains_key(&unit));
+            scheduler.slots[0].units.remove(&unit);
+            let effects = scheduler.submit(submission(2, "/b", "b2", Some("release")));
+            let effects = complete_measurements(&mut scheduler, effects);
+            assert_eq!(starts(&effects).len(), 1, "placed like any build");
+        }
     }
 }

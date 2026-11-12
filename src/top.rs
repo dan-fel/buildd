@@ -361,6 +361,14 @@ fn host_lines(name: &str, os: &str, status: &Status) -> Vec<Line<'static>> {
     } else if status.queue.iter().any(|build| build.exclusive) {
         lines.push(Line::from("  Exclusive build queued: later submissions wait").yellow());
     }
+    if status
+        .slots
+        .iter()
+        .any(|slot| slot.build.as_ref().is_some_and(|build| build.urgent))
+        || status.queue.iter().any(|build| build.urgent)
+    {
+        lines.push(Line::from("  Urgent work: other builds stop and wait").yellow());
+    }
     if let Some(reserved) = status.unmeasured_memory {
         lines.push(Line::from(format!(
             "  Unmeasured builds: {} reserved each",
@@ -415,8 +423,10 @@ fn running_lines(host: &str, slot: &SlotStatus, commands: bool) -> Vec<Line<'sta
         Line::from(vec![
             Span::from(format!("{host} {}", short_slot(&slot.name))).bold(),
             Span::from(format!(
-                "  {phase}{} · {} · {} jobs  ",
+                "  {phase}{}{}{} · {} · {} jobs  ",
                 if build.exclusive { " (exclusive)" } else { "" },
+                if build.urgent { " (urgent)" } else { "" },
+                if build.preempted { " (preempted)" } else { "" },
                 brief(build.elapsed_ms),
                 build.tokens
             ))
@@ -460,6 +470,9 @@ fn queued_lines(
     if build.exclusive {
         details.push(Span::from(" · exclusive").yellow());
     }
+    if build.urgent {
+        details.push(Span::from(" · urgent").yellow());
+    }
     match &build.wait {
         Some(Wait::Memory { needed, .. }) => {
             details.push(
@@ -478,7 +491,16 @@ fn queued_lines(
         Some(Wait::Disk { disk }) => {
             details.push(Span::from(format!(" · waiting for disk: {disk}")).yellow());
         }
-        Some(Wait::Slot | Wait::Exclusive | Wait::Queue) | None => {}
+        Some(Wait::Kept { slot }) => {
+            details.push(
+                Span::from(format!(
+                    " · waiting for {}, which keeps its target",
+                    short_slot(slot)
+                ))
+                .yellow(),
+            );
+        }
+        Some(Wait::Slot | Wait::Exclusive | Wait::Urgent | Wait::Queue) | None => {}
     }
     if let Some(estimate) = build.estimate_ms {
         details.push(Span::from(format!(" · build ~{}", brief(estimate))).dark_gray());
@@ -841,6 +863,23 @@ fn describe(kind: &EventKind) -> Option<(String, Style)> {
                 Style::new().fg(Color::Yellow),
             )
         }
+        EventKind::Preempted {
+            slot,
+            who,
+            operation,
+            revision,
+        } => {
+            let operation = operation_summary(operation);
+            (
+                format!(
+                    "{} stopped {operation} @ {} for urgent work; {} waits again",
+                    short_slot(slot),
+                    revision.short(),
+                    requesters(who),
+                ),
+                Style::new().fg(Color::Yellow),
+            )
+        }
         EventKind::Duplicated { slot, crates } => (
             format!(
                 "{} holds {crates} crates in several variants: builds select different features",
@@ -986,6 +1025,7 @@ mod tests {
             command: Command::Check,
             args: vec!["-p".into(), package.into()],
             rustflags: Vec::new(),
+            kept_target: None,
         }
     }
 
@@ -1030,7 +1070,9 @@ mod tests {
                             compiled: 3,
                             fresh: 412,
                             cancelled: false,
+                            preempted: false,
                             exclusive: false,
+                            urgent: false,
                             tokens: 4,
                             phase: Phase::Testing,
                         }),
@@ -1048,6 +1090,7 @@ mod tests {
                                 command: Command::Test,
                                 args: Vec::new(),
                                 rustflags: Vec::new(),
+                                kept_target: None,
                             },
                             outcome: Outcome::Exited { code: 0 },
                             build_ms: 300_000,
@@ -1062,6 +1105,7 @@ mod tests {
                     who: vec!["agent-5".into()],
                     waited_ms: 2100,
                     exclusive: false,
+                    urgent: false,
                     estimate_ms: Some(40_000),
                     wait: Some(Wait::Warm {
                         hold: Hold {
@@ -1361,6 +1405,7 @@ mod tests {
                 "import subprocess\nprint('script_detail_marker')".into(),
             ],
             rustflags: Vec::new(),
+            kept_target: None,
         };
         activity.status.queue[0].operation = Operation {
             command: Command::Nextest,
@@ -1377,6 +1422,7 @@ mod tests {
             .map(str::to_owned)
             .collect(),
             rustflags: Vec::new(),
+            kept_target: None,
         };
         let mut view = View::default();
         let text = screen(&Ok(activity.clone()), &[], now, &mut view, (80, 28));
