@@ -1937,6 +1937,12 @@ impl<D: Distance> Scheduler<D> {
     /// prospective `build`, expected to grow by its growth in the slot it
     /// takes (a new one when None), reserves output space together with
     /// running builds; that slot gives up nothing for it.
+    ///
+    /// The two limits hold admission differently. The free-disk floor
+    /// protects the volume: below it, with what running builds and this
+    /// build reserve, nothing starts. The budget bounds what the slots keep:
+    /// measuring and eviction restore it while builds go on starting, and
+    /// builds wait for it only when nothing idle can be given up.
     fn keep_disk(
         &mut self,
         build: Option<(Growth, Option<usize>)>,
@@ -1966,8 +1972,8 @@ impl<D: Distance> Scheduler<D> {
             });
         }
         // Unmeasured completed builds reserve one output allowance each.
-        // Near the budget this forces a scan before stale sizes admit more
-        // work; away from it, short edit/build loops keep their quiet period.
+        // Near the budget this forces a scan, so eviction works from real
+        // sizes; away from it, short edit/build loops keep their quiet period.
         let unmeasured = self
             .slots
             .iter()
@@ -1983,55 +1989,60 @@ impl<D: Distance> Scheduler<D> {
                 .slots
                 .iter()
                 .any(|slot| slot.size.is_none() && slot.unmeasured > 0);
-        if shortage.needed() > 0 || near_budget || unknown {
+        let pressure = shortage.needed() > 0 || near_budget || unknown;
+        // The build's own slot is measured after its build, like any other.
+        let keep = build.and_then(|(_, slot)| slot);
+        if pressure {
             let dirty = self
                 .slots
                 .iter()
                 .enumerate()
-                .filter(|(_, slot)| !slot.busy() && slot.unmeasured > 0)
+                .filter(|(index, slot)| !slot.busy() && slot.unmeasured > 0 && keep != Some(*index))
                 .map(|(index, _)| index)
                 .collect::<Vec<_>>();
-            if !dirty.is_empty() {
-                effects.extend(dirty.into_iter().map(|index| self.measure(index)));
-                return Some(DiskWait::Measuring);
-            }
+            effects.extend(dirty.into_iter().map(|index| self.measure(index)));
         }
-        if self.evicting.is_some() {
-            return Some(DiskWait::Evicting);
-        }
-        // Wait for every in-flight scan before choosing across idle caches.
-        // Its result may contain the oldest artifacts, or the needed space.
-        if (shortage.needed() > 0 || near_budget || unknown)
+        // What will free space or tell where it is: an eviction under way,
+        // scans in flight, and inventories cache-owner work holds. Builds go
+        // on starting and finishing meanwhile, so some scan is often in
+        // flight: eviction chooses among the measured idle slots instead of
+        // waiting for every scan.
+        let measuring = self
+            .slots
+            .iter()
+            .any(|slot| slot.chore == Some(Chore::Measuring));
+        let protected = pressure
             && self
                 .slots
                 .iter()
-                .any(|slot| slot.chore == Some(Chore::Measuring))
+                .any(|slot| slot.chore == Some(Chore::Cache) && slot.unmeasured > 0);
+        let mut evicting = self.evicting.is_some();
+        if shortage.needed() > 0
+            && !evicting
+            && let Some(effect) = self.evict(shortage, keep)
         {
-            return Some(DiskWait::Measuring);
-        }
-        if (shortage.needed() > 0 || near_budget || unknown)
-            && self
-                .slots
-                .iter()
-                .any(|slot| slot.chore == Some(Chore::Cache) && slot.unmeasured > 0)
-        {
-            return Some(DiskWait::Protected);
-        }
-        if shortage.needed() == 0 {
-            return None;
-        }
-        if let Some(effect) = self.evict(shortage, build.and_then(|(_, slot)| slot)) {
             effects.push(effect);
-            return Some(DiskWait::Evicting);
+            evicting = true;
         }
-        Some(if shortage.under_floor > 0 {
-            DiskWait::Headroom(headroom)
+        let maintaining = if evicting {
+            Some(DiskWait::Evicting)
+        } else if measuring {
+            Some(DiskWait::Measuring)
+        } else if protected {
+            Some(DiskWait::Protected)
         } else {
-            DiskWait::Budget {
+            None
+        };
+        if shortage.under_floor > 0 {
+            return Some(maintaining.unwrap_or(DiskWait::Headroom(headroom)));
+        }
+        if shortage.over_budget > 0 && maintaining.is_none() {
+            return Some(DiskWait::Budget {
                 used: self.disk_used(),
                 budget: self.disk_budget,
-            }
-        })
+            });
+        }
+        None
     }
 
     /// Whether urgent work is queued or running, and not withdrawn.
@@ -2344,16 +2355,6 @@ impl<D: Distance> Scheduler<D> {
         }
         if let Some(wait) = &status.disk_wait {
             notes.push(wait.to_string());
-        }
-        if self.disk_used() > self.disk_budget {
-            notes.push("cache disk budget must be met before admission".into());
-        }
-        if self
-            .slots
-            .iter()
-            .any(|slot| slot.size.is_none() && slot.unmeasured > 0)
-        {
-            notes.push("artifact inventories must be measured before admission".into());
         }
         let shared_slot = self.jobs.values().find_map(|job| {
             if !job.cancelled() && job.same_build(submission) {
@@ -3094,14 +3095,10 @@ mod tests {
         );
         scheduler.cache_release(cleanup, true);
         assert_eq!(scheduler.cache_generation(&name), Some(3));
-        let waiting = submit(&mut scheduler, 2, "/a", "a2");
-        assert!(starts(&waiting).is_empty());
-        assert_eq!(measures(&waiting), [0]);
-        assert_eq!(scheduler.cache_generation(&name), Some(3));
-        assert_eq!(
-            starts(&scheduler.measured(SlotKey(0), Ok(Inventory::default()))).len(),
-            1
-        );
+        // The build is the slot's next writer, measured after it like any.
+        let started = submit(&mut scheduler, 2, "/a", "a2");
+        assert_eq!(starts(&started).len(), 1);
+        assert!(measures(&started).is_empty());
         assert_eq!(scheduler.cache_generation(&name), Some(4));
     }
 
@@ -3765,7 +3762,11 @@ mod tests {
             removed(eviction),
             [(0, vec!["debug/incremental/old".into()])]
         );
-        assert_eq!(scheduler.disk_wait(), Some(&DiskWait::Evicting));
+        assert_eq!(
+            scheduler.disk_wait(),
+            None,
+            "the eviction restores the budget without holding admission"
+        );
         let ready = scheduler.evicted(vec![(SlotKey(0), Ok(()))]);
         assert_eq!(starts(&ready).len(), 1);
         assert!(
@@ -3789,11 +3790,13 @@ mod tests {
         assert!(starts(&finished).is_empty());
         assert_eq!(measures(&finished), [0]);
         assert_eq!(scheduler.slots[0].unmeasured, 1);
-        assert_eq!(scheduler.disk_wait(), Some(&DiskWait::Measuring));
+        // The queued build waits for its slot, not for the measurement.
+        assert_eq!(scheduler.disk_wait(), None);
+        assert_eq!(scheduler.status(|_| 0).1[0].wait, Some(Wait::Slot));
     }
 
     #[test]
-    fn disk_pressure_waits_for_its_inventory_before_starting_another_repository() {
+    fn disk_pressure_measures_without_holding_another_repositorys_build() {
         let mut scheduler = scheduler(2);
         scheduler.disk_budget = 50;
         scheduler.build_headroom = 20;
@@ -3817,8 +3820,9 @@ mod tests {
             urgent: false,
             optional: false,
         });
-        assert!(starts(&waiting).is_empty());
-        assert_eq!(scheduler.disk_wait(), Some(&DiskWait::Measuring));
+        // The floor holds, so the measurement near the budget holds nothing.
+        assert_eq!(starts(&waiting).len(), 1);
+        assert_eq!(scheduler.disk_wait(), None);
         let measured = scheduler.measured(
             SlotKey(0),
             Ok(Inventory {
@@ -3826,7 +3830,7 @@ mod tests {
                 ..Inventory::default()
             }),
         );
-        assert_eq!(starts(&measured).len(), 1);
+        assert!(starts(&measured).is_empty());
     }
 
     #[test]
@@ -3841,8 +3845,9 @@ mod tests {
         scheduler.slots[0].size = Some(40);
         scheduler.disk_budget = 50;
         scheduler.build_headroom = 20;
+        // It waits for the slot the cache owner holds, not for disk.
         assert!(starts(&submit(&mut scheduler, 2, "/b", "b1")).is_empty());
-        assert_eq!(scheduler.disk_wait(), Some(&DiskWait::Protected));
+        assert_eq!(scheduler.disk_wait(), None);
         let released = scheduler.cache_release(held, false);
         assert!(starts(&released).is_empty());
         assert_eq!(measures(&released), [0]);
@@ -4113,19 +4118,13 @@ mod tests {
         scheduler.disk_wait_limit = Duration::from_secs(3600);
         scheduler.observe_disk(Some(14));
         let exited = scheduler.exited(running, &ok(), None, BuildReport::default());
-        assert_eq!(measures(&exited), [0], "pressure measures the idle slot");
-        let measured = scheduler.measured(SlotKey(0), Ok(Inventory::default()));
-        assert!(starts(&measured).is_empty());
+        // The idle slot it takes gives up nothing for it, so nothing is
+        // measured or evicted, and the floor holds it.
+        assert!(starts(&exited).is_empty());
+        assert!(measures(&exited).is_empty());
         assert!(
-            matches!(
-                sent(&measured, 2)[..],
-                [Message::Waiting {
-                    wait: Wait::Disk {
-                        disk: DiskWait::Headroom(_)
-                    }
-                }]
-            ),
-            "{measured:?}"
+            matches!(scheduler.disk_wait(), Some(DiskWait::Headroom(_))),
+            "{exited:?}"
         );
         // Nothing runs and nothing idle is left to evict: only someone
         // freeing space helps. Within the bound the build waits.
@@ -4154,6 +4153,107 @@ mod tests {
     }
 
     #[test]
+    fn eviction_starts_while_another_slot_is_still_measured() {
+        let mut scheduler = scheduler(2);
+        scheduler.disk_budget = 50;
+        scheduler.unmeasured_memory = Some(1);
+        let [(first, ..)] = starts(&submit(&mut scheduler, 1, "/a", "a1"))[..] else {
+            panic!("the first build starts");
+        };
+        let [(second, ..)] = starts(&submit(&mut scheduler, 2, "/b", "b1"))[..] else {
+            panic!("the second build starts");
+        };
+        for slot in &mut scheduler.slots {
+            slot.unmeasured = MEASURE_DUE - 1;
+        }
+        assert_eq!(
+            measures(&scheduler.exited(first, &ok(), None, BuildReport::default())),
+            [0]
+        );
+        assert_eq!(
+            measures(&scheduler.exited(second, &ok(), None, BuildReport::default())),
+            [1]
+        );
+        let mut held = inventory(&["debug/1111111111111111".into()], 20);
+        held.total += 80;
+        held.items.push(Evictable {
+            paths: vec!["/target/debug/incremental/old".into()],
+            kind: Kind::Cache,
+            written: SystemTime::UNIX_EPOCH,
+            bytes: 80,
+            freeable: 80,
+        });
+        // Slot 1's scan is still in flight: slot 0 gives up its oldest
+        // cache now rather than after it.
+        let measured = scheduler.measured(SlotKey(0), Ok(held));
+        let eviction = measured
+            .iter()
+            .find(|effect| matches!(effect, Effect::Evict(_)))
+            .expect("the eviction does not wait for slot 1");
+        let [(0, paths)] = &removed(eviction)[..] else {
+            panic!("{eviction:?}");
+        };
+        assert!(paths.contains(&"debug/incremental/old".into()), "{paths:?}");
+    }
+
+    #[test]
+    fn an_eviction_under_way_holds_a_build_only_below_the_floor() {
+        let elsewhere = |scheduler: &mut Scheduler<Table>, waiter: u64, project: &str| {
+            let mut source = source(&format!("/{project}"));
+            source.repository = format!("/{project}/.git").into();
+            scheduler.submit(Submission {
+                waiter: WaiterId(waiter),
+                source,
+                revision: revision(&format!("{project}1")),
+                operation: check(),
+                label: None,
+                copy_to: None,
+                rerun_all: false,
+                exclusive: false,
+                urgent: false,
+                optional: false,
+            })
+        };
+        let mut scheduler = scheduler(3);
+        scheduler.disk_budget = 50;
+        // Unfamiliar builds have a reservation: memory holds none of them.
+        scheduler.unmeasured_memory = Some(1);
+        let [(job, ..)] = starts(&submit(&mut scheduler, 1, "/a", "a1"))[..] else {
+            panic!("the first build starts");
+        };
+        scheduler.slots[0].unmeasured = MEASURE_DUE - 1;
+        let finished = scheduler.exited(job, &ok(), None, BuildReport::default());
+        assert_eq!(measures(&finished), [0]);
+        let mut held = inventory(&["debug/1111111111111111".into()], 20);
+        held.total += 80;
+        held.items.push(Evictable {
+            paths: vec!["/target/debug/incremental/old".into()],
+            kind: Kind::Cache,
+            written: SystemTime::UNIX_EPOCH,
+            bytes: 80,
+            freeable: 80,
+        });
+        let measured = scheduler.measured(SlotKey(0), Ok(held));
+        assert!(
+            measured
+                .iter()
+                .any(|effect| matches!(effect, Effect::Evict(_))),
+            "{measured:?}"
+        );
+        // Over the budget, above the floor: another repository's build
+        // starts while the eviction restores the budget.
+        assert_eq!(starts(&elsewhere(&mut scheduler, 2, "b")).len(), 1);
+        assert_eq!(scheduler.disk_wait(), None);
+        // Below the floor with what it adds, a build waits for what the
+        // eviction frees: 12 free, and a floor of 5 plus 10 for the build.
+        scheduler.min_free = 5;
+        scheduler.build_headroom = 10;
+        scheduler.observe_disk(Some(12));
+        assert!(starts(&elsewhere(&mut scheduler, 3, "c")).is_empty());
+        assert_eq!(scheduler.disk_wait(), Some(&DiskWait::Evicting));
+    }
+
+    #[test]
     fn a_budget_below_unreclaimable_files_cannot_admit_more_work() {
         let mut scheduler = scheduler(1);
         scheduler.disk_budget = 50;
@@ -4163,15 +4263,20 @@ mod tests {
             Some(revision("old")),
             SlotRecord::default(),
         );
-        assert!(starts(&submit(&mut scheduler, 1, "/a", "a1")).is_empty());
+        let [Effect::Measure(idle)] =
+            &scheduler.measurement_due(Instant::now() + MEASURE_QUIET)[..]
+        else {
+            panic!("the restored slot is measured in a quiet period");
+        };
         let measured = scheduler.measured(
-            SlotKey(0),
+            idle.key,
             Ok(Inventory {
                 total: 51,
                 ..Inventory::default()
             }),
         );
         assert!(starts(&measured).is_empty());
+        assert!(starts(&submit(&mut scheduler, 1, "/a", "a1")).is_empty());
         assert_eq!(
             scheduler.disk_wait(),
             Some(&DiskWait::Budget {
@@ -4182,7 +4287,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_free_space_and_unknown_restored_targets_cannot_admit_builds() {
+    fn unknown_free_space_cannot_admit_builds_and_an_unknown_restored_target_can() {
         let mut scheduler = scheduler(1);
         scheduler.observe_disk(None);
         assert!(starts(&submit(&mut scheduler, 1, "/a", "a1")).is_empty());
@@ -4193,14 +4298,12 @@ mod tests {
             Some(revision("old")),
             SlotRecord::default(),
         );
+        // Free space is known again: the floor holds, and the restored
+        // target is measured after the build that reuses it.
         scheduler.observe_disk(Some(u64::MAX));
-        let measured = scheduler.maintain();
-        assert!(starts(&measured).is_empty());
-        assert_eq!(measures(&measured), [0]);
-        assert_eq!(
-            starts(&scheduler.measured(SlotKey(0), Ok(Inventory::default()))).len(),
-            1
-        );
+        let started = scheduler.maintain();
+        assert_eq!(starts(&started).len(), 1);
+        assert!(measures(&started).is_empty());
     }
 
     #[test]

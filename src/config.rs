@@ -17,10 +17,13 @@ pub struct Config {
     pub test_jobs: usize,
     /// Disk the targets of all slots, of every repository, may keep together
     /// between builds, in bytes, plus what running builds add before their
-    /// slots are measured.
+    /// slots are measured. Eviction restores it while builds go on starting;
+    /// they wait for it only when nothing idle can be given up.
     pub disk: u64,
-    /// Disk the volume holding the home keeps free, in bytes. Breaching
-    /// it stops running builds before their idle artifacts are reclaimed.
+    /// Disk the volume holding the home keeps free, in bytes. A build starts
+    /// only while this, what running builds reserve and what it is expected
+    /// to add stay free. Breaching it stops running builds before their idle
+    /// artifacts are reclaimed.
     pub min_free: u64,
     /// Output growth assumed for a build whose slot has not measured what
     /// that kind of build adds, in bytes. Builds with history reserve their
