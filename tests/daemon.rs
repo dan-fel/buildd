@@ -1166,6 +1166,29 @@ fn automatic_routing_honors_same_os_hosts_and_persistent_policy() {
 }
 
 #[test]
+fn the_daemon_a_client_asks_records_how_long_it_waited_wherever_it_was_built() {
+    let hosts = RemoteHost::for_os(std::env::consts::OS);
+    let repository = crate_repository(None);
+    let mut request = run_request(&repository.0, &["sh", "-c", "printf 'far\\n'"]);
+    request.host = Some("far".into());
+    let messages = hosts.local.submit(request);
+    assert!(outcome(&messages).success(), "{messages:?}");
+    let waits = client::waits(hosts.local.connect(), 1).unwrap();
+    assert_eq!(waits.all.requests, 1, "{waits:?}");
+    assert!(waits.all.waited_ms > 0);
+    assert_eq!(waits.hosts[0].name, "far");
+    assert_eq!(waits.commands[0].name, "run");
+    // The remote host built it, but only the daemon asked records the wait.
+    assert_eq!(
+        client::waits(hosts.remote.connect(), 1)
+            .unwrap()
+            .all
+            .requests,
+        0
+    );
+}
+
+#[test]
 fn a_build_a_host_gives_up_before_starting_goes_to_the_next_host() {
     // The remote's larger memory budget ranks it first; its upload fails.
     let hosts = RemoteHost::with_remote(

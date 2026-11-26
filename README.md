@@ -25,6 +25,7 @@ buildd clippy --workspace --all-targets -- -D warnings
 buildd plan test --workspace           # preview placement without building
 buildd top                             # live builds, queues and resources
 buildd failures                        # recent failures and their logs
+buildd waits                           # how long builds kept you waiting, and where
 ```
 
 Use `buildd help` for all commands and options. buildd's options go before

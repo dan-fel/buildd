@@ -841,6 +841,26 @@ fn describe(kind: &EventKind) -> Option<(String, Style)> {
                 Style::new().fg(Color::Yellow),
             )
         }
+        EventKind::Answered {
+            who,
+            operation,
+            host,
+            passed_on,
+            ..
+        } => {
+            if passed_on.is_empty() {
+                return None;
+            }
+            let operation = operation_summary(operation);
+            (
+                format!(
+                    "{who}'s {operation} passed on by {} to {}",
+                    passed_on.join(", "),
+                    host.as_deref().unwrap_or("no host")
+                ),
+                Style::new().fg(Color::Yellow),
+            )
+        }
         EventKind::Refused {
             operation,
             revision,

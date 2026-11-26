@@ -8,7 +8,7 @@ pub use crate::socket::UnixStream;
 use serde::de::DeserializeOwned;
 
 use crate::protocol::{
-    Activity, BuildRequest, Failures, Message, Plan, RemoteActivity, Request, Status,
+    Activity, BuildRequest, Failures, Message, Plan, RemoteActivity, Request, Status, Waits,
 };
 
 /// Connects to the daemon of `home`.
@@ -197,6 +197,15 @@ pub fn remotes(stream: UnixStream) -> Result<Vec<RemoteActivity>, String> {
 /// builds for `os` or it could not be asked.
 pub fn failures(stream: UnixStream, hours: u64, os: Option<String>) -> Result<Failures, String> {
     ask::<Result<Failures, String>>(stream, &Request::Failures { hours, os })?
+}
+
+/// How long the builds clients asked this daemon for in the last `hours`
+/// waited for their results.
+///
+/// # Errors
+/// When the connection fails or the daemon breaks the protocol.
+pub fn waits(stream: UnixStream, hours: u64) -> Result<Waits, String> {
+    ask::<Waits>(stream, &Request::Waits { hours })
 }
 
 /// Stops the daemon taking new builds (`drain`), or makes it take them again.

@@ -41,3 +41,4 @@ mod slot;
 pub mod snapshot;
 pub mod socket;
 mod spawn;
+mod waits;

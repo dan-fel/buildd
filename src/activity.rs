@@ -182,7 +182,8 @@ impl ActivityLog {
             | EventKind::Preempted { .. }
             | EventKind::Held { .. }
             | EventKind::Duplicated { .. }
-            | EventKind::Refused { .. } => {}
+            | EventKind::Refused { .. }
+            | EventKind::Answered { .. } => {}
         }
         let event = Event {
             at_ms: epoch_millis(at),

@@ -27,8 +27,9 @@ use crate::memory;
 use crate::passed::{self, PassedBinary};
 use crate::products::{self, Product};
 use crate::protocol::{
-    Activity, BuildReport, BuildRequest, Capacity, EventKind, Failures, Forecast, Message, Mirror,
-    Outcome, Plan, RemoteActivity, Request, RevisionRequest, Status, TestMemory, Usage,
+    Activity, Answer, BuildReport, BuildRequest, Capacity, EventKind, Failures, Forecast, Message,
+    Mirror, Outcome, Plan, RemoteActivity, Request, RevisionRequest, Status, TestMemory, Usage,
+    Waits,
 };
 use crate::remote;
 use crate::run::{self, RunDirectory};
@@ -125,6 +126,12 @@ enum Event {
         outcome: Outcome,
         usage: Option<Usage>,
         report: BuildReport,
+    },
+    /// A client's connection saw `kind` happen, for the event file; told
+    /// on `recorded` once it is there.
+    Report {
+        kind: EventKind,
+        recorded: Sender<()>,
     },
     /// Idle slots removed what the scheduler chose for them to give up;
     /// each did as its result says.
@@ -394,6 +401,9 @@ impl Connection {
                     .and_then(|repository| self.capacity(repository, prefix, operation));
                 let _ = write_line(&mut stream, &capacity);
             }
+            Ok(Request::Waits { hours }) => {
+                let _ = write_line(&mut stream, &self.waits(hours));
+            }
             Ok(Request::Failures { hours, os }) => {
                 let failures = match os {
                     Some(os) if os != std::env::consts::OS => self
@@ -612,6 +622,22 @@ impl Connection {
         )
     }
 
+    /// How long the builds clients asked this daemon for in the last
+    /// `hours` waited, from the event file.
+    fn waits(&self, hours: u64) -> Waits {
+        let since = SystemTime::now()
+            .checked_sub(Duration::from_secs(hours.saturating_mul(3600)))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let since_ms = since
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("the clock is past 1970")
+            .as_millis();
+        crate::waits::summarize(
+            &EventFile::new(&self.home).read(),
+            u64::try_from(since_ms).expect("milliseconds since 1970 fit u64"),
+        )
+    }
+
     /// What each remote host's daemon does, asked in parallel.
     fn remote_activity(&self) -> Vec<RemoteActivity> {
         std::thread::scope(|scope| {
@@ -692,15 +718,21 @@ impl Connection {
         };
         drop(reader);
         // The daemon that asked places the build again if this one refuses.
-        if let Ended::Refused(reason) = self.submit(&mut stream, submission) {
-            let _ = write_line(&mut stream, &Message::Rejected { reason });
+        match self.submit(&mut stream, submission) {
+            Ended::Last(last) => {
+                let _ = write_line(&mut stream, &last);
+            }
+            Ended::Refused(reason) => {
+                let _ = write_line(&mut stream, &Message::Rejected { reason });
+            }
+            Ended::Withdrawn => {}
         }
         let _ = stream.shutdown(std::net::Shutdown::Both);
     }
 
     /// Forwards the already captured tree to `remote`, and its messages to
-    /// the client: every one, unless `remote` gives the build up before
-    /// starting it, which another host may then build.
+    /// the client until the last one, which it leaves to the caller, as it
+    /// does `remote` giving the build up before starting it.
     fn build_remotely(
         &self,
         stream: &mut UnixStream,
@@ -739,11 +771,12 @@ impl Connection {
             (Ok(writer), Ok(watched)) => (writer, watched),
             (Err(error), _) | (_, Err(error)) => {
                 log!("could not write to a client: {error}");
-                return Ended::Answered;
+                return Ended::Withdrawn;
             }
         };
         let mut started = false;
         let mut refused = None;
+        let mut last = None;
         let built = remote::build(
             remote,
             source,
@@ -770,25 +803,28 @@ impl Connection {
                     refused = Some(reason.clone());
                     false
                 }
+                message if message.is_final() => {
+                    last = Some(message.clone());
+                    false
+                }
                 message => {
                     started |= matches!(message, Message::Started { .. });
                     write_line(&mut writer, message).is_ok()
                 }
             },
         );
-        match (built, refused) {
-            (Ok(()), Some(reason)) => Ended::Refused(reason),
-            (Ok(()), None) => Ended::Answered,
-            (Err(reason), _) if !started => Ended::Refused(reason),
-            (Err(reason), _) => {
-                let _ = write_line(stream, &Message::Rejected { reason });
-                Ended::Answered
-            }
+        match (built, refused, last) {
+            (Ok(()), Some(reason), _) => Ended::Refused(reason),
+            (Ok(()), None, Some(last)) => Ended::Last(last),
+            (Ok(()), None, None) => Ended::Withdrawn,
+            (Err(reason), ..) if !started => Ended::Refused(reason),
+            (Err(reason), ..) => Ended::Last(Message::Rejected { reason }),
         }
     }
 
     fn build(self, mut stream: UnixStream, reader: BufReader<UnixStream>, request: BuildRequest) {
         drop(reader);
+        let asked = Instant::now();
         let prepared = self.capture(&request);
         let (source, revision) = match prepared {
             Ok(prepared) => prepared,
@@ -802,15 +838,44 @@ impl Connection {
             .lock()
             .expect("router cannot panic")
             .hosts(&self.remotes);
+        // Every way the request ends from here on is recorded once, by the
+        // daemon its client asked, whichever host built it.
+        // It is recorded before the client hears the last message, so the
+        // event file holds it once the client has its answer.
+        let answered = |host: Option<String>, answer: Answer, refusals: &[(String, String)]| {
+            let who = request.label.clone().unwrap_or_else(|| {
+                source.worktree.file_name().map_or_else(
+                    || source.worktree.display().to_string(),
+                    |name| name.to_string_lossy().into_owned(),
+                )
+            });
+            let (recorded, stored) = crossbeam_channel::bounded(1);
+            let kind = EventKind::Answered {
+                who,
+                worktree: source.worktree.clone(),
+                operation: request.operation.clone(),
+                host,
+                optional: request.optional,
+                waited_ms: u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX),
+                answer,
+                passed_on: refusals.iter().map(|(host, _)| host.clone()).collect(),
+            };
+            if self.events.send(Event::Report { kind, recorded }).is_ok() {
+                let _ = stored.recv();
+            }
+        };
+        let finish = |stream: &mut UnixStream,
+                      host: Option<String>,
+                      last: Message,
+                      refusals: &[(String, String)]| {
+            answered(host, Answer::of(&last), refusals);
+            let _ = write_line(stream, &last);
+        };
         if let Some(name) = &request.host
             && !hosts.iter().any(|host| host.name == *name)
         {
-            let _ = write_line(
-                &mut stream,
-                &Message::Rejected {
-                    reason: format!("unknown build host {name}"),
-                },
-            );
+            let reason = format!("unknown build host {name}");
+            finish(&mut stream, None, Message::Rejected { reason }, &[]);
             return;
         }
         let project = slot::project_name(&source.repository);
@@ -869,7 +934,7 @@ impl Connection {
                         .map(|(host, reason)| format!("; {host} refused it: {reason}"))
                         .collect::<String>();
                     let reason = format!("{reason}{refused}");
-                    let _ = write_line(&mut stream, &Message::Rejected { reason });
+                    finish(&mut stream, None, Message::Rejected { reason }, &refusals);
                     break;
                 }
             };
@@ -877,7 +942,8 @@ impl Connection {
                 if let Some(directory) = &request.copy_to
                     && let Err(reason) = copy_destination_here(directory, &self.home)
                 {
-                    let _ = write_line(&mut stream, &Message::Rejected { reason });
+                    let host = Some(placement.host.clone());
+                    finish(&mut stream, host, Message::Rejected { reason }, &refusals);
                     break;
                 }
                 self.submit(
@@ -903,8 +969,16 @@ impl Connection {
                     .expect("placed on configured host");
                 self.build_remotely(&mut stream, &request, remote, &source, &revision)
             };
-            let Ended::Refused(reason) = ended else {
-                break;
+            let reason = match ended {
+                Ended::Last(last) => {
+                    finish(&mut stream, Some(placement.host.clone()), last, &refusals);
+                    break;
+                }
+                Ended::Withdrawn => {
+                    answered(Some(placement.host.clone()), Answer::Withdrawn, &refusals);
+                    break;
+                }
+                Ended::Refused(reason) => reason,
             };
             refusals.push((placement.host.clone(), reason));
             let others = hosts.iter().any(|host| {
@@ -920,7 +994,7 @@ impl Connection {
                         .collect::<Vec<_>>()
                         .join("; "),
                 };
-                let _ = write_line(&mut stream, &Message::Rejected { reason });
+                finish(&mut stream, None, Message::Rejected { reason }, &refusals);
                 break;
             }
             let (host, reason) = refusals.last().expect("pushed above");
@@ -931,9 +1005,9 @@ impl Connection {
     }
 
     /// Hands `submission` to the scheduler and passes its messages to the
-    /// client until the last one; the end of the client's stream withdraws
-    /// it. A rejection before the build started is not passed on: the
-    /// caller decides who builds it then.
+    /// client until the last one, which it leaves to the caller, as it does
+    /// a rejection before the build started; the end of the client's stream
+    /// withdraws it.
     fn submit(&self, stream: &mut UnixStream, submission: Submission) -> Ended {
         let (messages, received) = crossbeam_channel::unbounded();
         if self
@@ -944,7 +1018,7 @@ impl Connection {
             })
             .is_err()
         {
-            return Ended::Answered;
+            return Ended::Withdrawn;
         }
         // The client sends nothing more; the end of its stream is its
         // withdrawal.
@@ -961,7 +1035,7 @@ impl Connection {
         });
         if watching.is_err() {
             let _ = self.events.send(Event::Withdraw { waiter });
-            return Ended::Answered;
+            return Ended::Withdrawn;
         }
         let mut started = false;
         for message in received {
@@ -970,27 +1044,52 @@ impl Connection {
             {
                 return Ended::Refused(reason.clone());
             }
+            if message.is_final() {
+                return Ended::Last(message);
+            }
             started |= matches!(message, Message::Started { .. });
-            let last = message.is_final();
             if write_line(stream, &message).is_err() {
                 let _ = self.events.send(Event::Withdraw { waiter });
                 break;
             }
-            if last {
-                break;
-            }
         }
-        Ended::Answered
+        Ended::Withdrawn
     }
 }
 
 /// How a build a host was asked for ended for the client.
 enum Ended {
-    /// The client heard the build's last message.
-    Answered,
+    /// The build's last message, which the client has not heard yet.
+    Last(Message),
+    /// The client went away before the last message.
+    Withdrawn,
     /// The host gave the build up before starting it, as the reason says,
     /// and the client has not heard it: another host may build it.
     Refused(String),
+}
+
+impl Answer {
+    /// How the request ended, from the last message its client heard.
+    fn of(last: &Message) -> Self {
+        match last {
+            Message::Finished {
+                outcome,
+                queued_ms,
+                build_ms,
+                test_ms,
+                ..
+            } => Self::Finished {
+                outcome: outcome.clone(),
+                queued_ms: *queued_ms,
+                build_ms: *build_ms,
+                test_ms: *test_ms,
+            },
+            Message::Rejected { reason } => Self::Rejected {
+                reason: reason.clone(),
+            },
+            other => panic!("{other:?} is not a last message"),
+        }
+    }
 }
 
 /// Checks a directory a request names to copy products into: an absolute
@@ -1230,6 +1329,11 @@ impl Daemon {
                 }
                 Event::Status { reply } => {
                     let _ = reply.send(self.status());
+                    Vec::new()
+                }
+                Event::Report { kind, recorded } => {
+                    self.log.record(SystemTime::now(), kind);
+                    let _ = recorded.send(());
                     Vec::new()
                 }
                 Event::Capacity {

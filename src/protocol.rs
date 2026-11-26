@@ -90,6 +90,49 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         os: Option<String>,
     },
+    /// Sum up how long the builds clients asked this daemon for in the last
+    /// `hours` waited for their results, wherever they were built, from the
+    /// event file. Answered with one [`Waits`].
+    Waits { hours: u64 },
+}
+
+/// How long the builds clients asked for since `since_ms` waited, from
+/// asking to their last message: what builds cost whoever waits for them.
+/// Optional work, which nobody waits for, is left out.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Waits {
+    pub since_ms: u64,
+    /// Every request together.
+    pub all: WaitGroup,
+    /// Of `all.waited_ms`, the builds' time in their host's queue, compiling
+    /// and running tests; the rest went to placing and transferring them,
+    /// and to requests answered without a build.
+    pub queued_ms: u64,
+    pub compiling_ms: u64,
+    pub testing_ms: u64,
+    /// Requests answered without a build, and their clients' wait for that.
+    pub rejected: u64,
+    pub rejected_ms: u64,
+    /// Requests their clients gave up before their last message.
+    pub withdrawn: u64,
+    pub withdrawn_ms: u64,
+    /// Requests a host gave up before starting them, passed on to another.
+    pub passed_on: u64,
+    /// By command, most waited first.
+    pub commands: Vec<WaitGroup>,
+    /// By the host that built them, most waited first.
+    pub hosts: Vec<WaitGroup>,
+}
+
+/// Requests and how long they waited for their results.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WaitGroup {
+    pub name: String,
+    pub requests: u64,
+    pub waited_ms: u64,
+    pub median_ms: u64,
+    pub p90_ms: u64,
+    pub p99_ms: u64,
 }
 
 /// The builds that failed since `since_ms`, summed up to find what keeps
@@ -991,6 +1034,23 @@ pub enum EventKind {
     /// More crates than before are compiled in several variants in `slot`:
     /// builds there select different features.
     Duplicated { slot: String, crates: usize },
+    /// The daemon `who` asked answered: after `waited_ms` from the request
+    /// to its last message, as `answer` says, built on `host` after the
+    /// hosts in `passed_on` gave it up before starting it. Only the daemon a
+    /// client asks records this, wherever the build ran.
+    Answered {
+        who: String,
+        worktree: PathBuf,
+        operation: Operation,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        optional: bool,
+        waited_ms: u64,
+        answer: Answer,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        passed_on: Vec<String>,
+    },
     /// Idle `slots` gave up what builds used longest ago to cover
     /// `shortage`: `caches` incremental caches, `units` compiled units and
     /// `test_files` directories tests left, `in_use` of them used in the last
@@ -1004,6 +1064,24 @@ pub enum EventKind {
         in_use: usize,
         slots: Vec<String>,
     },
+}
+
+/// How a request ended for its client.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Answer {
+    /// Its build ran, as [`Message::Finished`] says.
+    Finished {
+        outcome: Outcome,
+        queued_ms: u64,
+        build_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test_ms: Option<u64>,
+    },
+    /// It was answered without a build, as `reason` says.
+    Rejected { reason: String },
+    /// Its client went away before the last message.
+    Withdrawn,
 }
 
 /// How far build disk is from its limits, in bytes: the slots' targets

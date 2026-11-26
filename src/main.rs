@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use buildd::cargo::{Command, Operation};
 use buildd::log::gib;
-use buildd::protocol::{BuildRequest, Chore, Failures, Message, Outcome, Status};
+use buildd::protocol::{BuildRequest, Chore, Failures, Message, Outcome, Status, Waits};
 use buildd::socket::UnixStream;
 use buildd::{client, config};
 use serde::Deserialize;
@@ -75,6 +75,12 @@ usage:
       the tests and errors that fail most often, trees whose outcome
       changed between runs (flaky tests), the slowest tests, and where each
       build's log is. With --os, on the remote host for OS.
+  buildd waits [--hours N] [--json]
+      Sum up how long the builds asked of this daemon in the last N hours
+      (24) waited for their results, wherever they were built: in total,
+      as median, 90th and 99th percentile, by command and host, and how
+      much of it went to queues, compiling and tests. Optional work, which
+      nobody waits for, is left out.
   buildd drain | undrain
       Stop taking new builds, letting running and queued ones end (to keep
       the machine quiet, as for a benchmark), or take them again.
@@ -99,7 +105,8 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     };
     let command = match name.as_str() {
-        "daemon" | "status" | "top" | "drain" | "undrain" | "serve" | "failures" | "hosts" => None,
+        "daemon" | "status" | "top" | "drain" | "undrain" | "serve" | "failures" | "waits"
+        | "hosts" => None,
         "help" | "--help" | "-h" => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -136,6 +143,7 @@ fn main() -> ExitCode {
         }
         None if name == "serve" => serve(&home),
         None if name == "failures" => failures(&home, args.collect()),
+        None if name == "waits" => waits(&home, args.collect()),
         None if name == "hosts" => hosts(&home, args.collect()),
         None => status(&home),
     });
@@ -557,6 +565,118 @@ fn failures(home: &Path, args: Vec<String>) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn waits(home: &Path, args: Vec<String>) -> Result<ExitCode, String> {
+    let mut hours = 24;
+    let mut json = false;
+    let mut args = args.into_iter();
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "--hours" => {
+                hours = args
+                    .next()
+                    .ok_or("--hours needs a value")?
+                    .parse()
+                    .map_err(|_| "--hours takes a whole number".to_owned())?;
+            }
+            "--json" => json = true,
+            other => return Err(format!("unknown option `{other}`\n{USAGE}")),
+        }
+    }
+    let waits = client::waits(connect(home)?, hours)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string(&waits).expect("waits serialize")
+        );
+    } else {
+        print!("{}", render_waits(&waits, hours));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A duration as people compare them: 4.2 s, 38 s, 6.5 min, 2.1 h.
+fn duration(millis: u64) -> String {
+    #[expect(clippy::cast_precision_loss, reason = "a duration far below 2^52 ms")]
+    let seconds = millis as f64 / 1000.0;
+    if seconds < 10.0 {
+        format!("{seconds:.1} s")
+    } else if seconds < 120.0 {
+        format!("{seconds:.0} s")
+    } else if seconds < 7200.0 {
+        format!("{:.1} min", seconds / 60.0)
+    } else {
+        format!("{:.1} h", seconds / 3600.0)
+    }
+}
+
+fn render_waits(waits: &Waits, hours: u64) -> String {
+    use std::fmt::Write as _;
+
+    let all = &waits.all;
+    let mut out = String::new();
+    #[expect(clippy::cast_precision_loss, reason = "durations far below 2^52 ms")]
+    let waiting = all.waited_ms as f64 / (hours.max(1) * 3_600_000) as f64;
+    let _ = writeln!(
+        out,
+        "last {hours} h: {} builds asked for waited {} for their results, \
+         {waiting:.2} waiting at any time on average",
+        all.requests,
+        duration(all.waited_ms),
+    );
+    if all.requests == 0 {
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "time to result: median {} · p90 {} · p99 {}",
+        duration(all.median_ms),
+        duration(all.p90_ms),
+        duration(all.p99_ms)
+    );
+    let share = |ms: u64| {
+        #[expect(clippy::cast_precision_loss, reason = "durations far below 2^52 ms")]
+        let share = ms as f64 * 100.0 / all.waited_ms.max(1) as f64;
+        format!("{} ({share:.0}%)", duration(ms))
+    };
+    let built = waits.queued_ms + waits.compiling_ms + waits.testing_ms;
+    let unbuilt = waits.rejected_ms + waits.withdrawn_ms;
+    let _ = writeln!(
+        out,
+        "where it went: queued {} · compiling {} · tests {} · placing and transfer {} · no result {}",
+        share(waits.queued_ms),
+        share(waits.compiling_ms),
+        share(waits.testing_ms),
+        share(all.waited_ms.saturating_sub(built + unbuilt)),
+        share(unbuilt),
+    );
+    let _ = writeln!(
+        out,
+        "without a result: {} rejected ({}), {} given up by their client ({}); \
+         {} passed on after a host gave them up",
+        waits.rejected,
+        duration(waits.rejected_ms),
+        waits.withdrawn,
+        duration(waits.withdrawn_ms),
+        waits.passed_on,
+    );
+    for (title, groups) in [("by command", &waits.commands), ("by host", &waits.hosts)] {
+        let _ = writeln!(out, "\n{title}");
+        for group in groups {
+            let _ = writeln!(
+                out,
+                "  {:<12} {:>5}  waited {:>9}  median {:>8}  p90 {:>8}  p99 {:>8}",
+                group.name,
+                group.requests,
+                duration(group.waited_ms),
+                duration(group.median_ms),
+                duration(group.p90_ms),
+                duration(group.p99_ms),
+            );
+        }
+    }
+    out
+}
+
 fn render_failures(summary: &Failures, hours: u64) -> String {
     use std::fmt::Write as _;
 
@@ -936,6 +1056,58 @@ mod tests {
         let mut args = args.iter().map(|argument| (*argument).to_owned()).collect();
         let options = Options::take(&mut args, Path::new("/work"));
         (options, args)
+    }
+
+    #[test]
+    fn waits_render_the_total_its_split_and_the_slowest_groups() {
+        use buildd::protocol::WaitGroup;
+        let group = |name: &str, requests, waited_ms, median_ms, p90_ms, p99_ms| WaitGroup {
+            name: name.into(),
+            requests,
+            waited_ms,
+            median_ms,
+            p90_ms,
+            p99_ms,
+        };
+        let waits = Waits {
+            since_ms: 0,
+            all: group("all", 4, 7_200_000, 60_000, 600_000, 2_000_000),
+            queued_ms: 1_800_000,
+            compiling_ms: 3_600_000,
+            testing_ms: 360_000,
+            rejected: 1,
+            rejected_ms: 120_000,
+            withdrawn: 1,
+            withdrawn_ms: 240_000,
+            passed_on: 2,
+            commands: vec![group("nextest", 3, 6_000_000, 90_000, 600_000, 2_000_000)],
+            hosts: vec![group("far", 4, 7_200_000, 60_000, 600_000, 2_000_000)],
+        };
+        let text = render_waits(&waits, 24);
+        println!("{text}");
+        assert!(
+            text.starts_with(
+                "last 24 h: 4 builds asked for waited 2.0 h for their results, \
+                 0.08 waiting at any time on average\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("median 60 s · p90 10.0 min · p99 33.3 min"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "queued 30.0 min (25%) · compiling 60.0 min (50%) · tests 6.0 min (5%) · \
+                 placing and transfer 18.0 min (15%) · no result 6.0 min (5%)"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("2 passed on after a host gave them up"),
+            "{text}"
+        );
+        assert!(text.contains("\nby host\n  far "), "{text}");
     }
 
     #[test]
