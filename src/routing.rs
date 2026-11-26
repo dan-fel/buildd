@@ -221,7 +221,9 @@ impl Router {
         Ok(host)
     }
 
-    fn exclusion(
+    /// Why `host` cannot build `request`, if it cannot: policy and the
+    /// request's constraints, then what `capacity` says of the host.
+    pub(crate) fn exclusion(
         &self,
         host: &Host,
         request: &BuildRequest,

@@ -1145,15 +1145,20 @@ fn automatic_routing_honors_same_os_hosts_and_persistent_policy() {
     assert_eq!(hosts.remote.activity().totals.builds, 1);
     let mut local = request.clone();
     local.host = Some("local".into());
-    assert!(matches!(
-        hosts.local.submit(local).last(),
-        Some(Message::Rejected { .. })
-    ));
+    let rejected = |messages: Vec<Message>| match messages.last() {
+        Some(Message::Rejected { reason }) => reason.clone(),
+        _ => panic!("expected a rejection: {messages:?}"),
+    };
+    assert_eq!(
+        rejected(hosts.local.submit(local)),
+        "no build host accepts this request: local: host is disabled; \
+         far: excluded by the request's host, OS or artifact destination"
+    );
     client::set_host(hosts.local.connect(), "far".into(), false).unwrap();
-    assert!(matches!(
-        hosts.local.submit(request.clone()).last(),
-        Some(Message::Rejected { .. })
-    ));
+    assert_eq!(
+        rejected(hosts.local.submit(request.clone())),
+        "no build host accepts this request: local: host is disabled; far: host is disabled"
+    );
     hosts.local.restart();
     assert!(
         client::hosts(hosts.local.connect())

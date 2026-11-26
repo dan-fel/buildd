@@ -899,6 +899,24 @@ impl Connection {
             finish(&mut stream, None, Message::Rejected { reason }, &[]);
             return;
         }
+        if !hosts.iter().any(|host| request.accepts_host(host)) {
+            let excluded = {
+                let router = self.router.lock().expect("router cannot panic");
+                hosts
+                    .iter()
+                    .map(|host| {
+                        let exclusion = router
+                            .exclusion(host, &request, None, None)
+                            .expect("a host the request does not accept has an exclusion");
+                        format!("{}: {exclusion}", host.name)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            };
+            let reason = format!("no build host accepts this request: {excluded}");
+            finish(&mut stream, None, Message::Rejected { reason }, &[]);
+            return;
+        }
         let project = slot::project_name(&source.repository);
         // Hosts that gave the build up before starting it, and why.
         let mut refusals = Vec::<(String, String)>::new();
