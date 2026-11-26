@@ -458,15 +458,19 @@ impl Slot {
     /// far as its history tells: the larger of what the latest measured
     /// build of the compilation (else of the same command in the same
     /// directory) added, and how far the target is below the size that
-    /// build left. A target of unknown size counts as empty.
+    /// build left. For a target of unknown size, as after a restart, what
+    /// that build added: counting the target as empty would reserve all of
+    /// it again.
     fn growth(&self, compilation: &Compilation) -> Option<u64> {
-        let size = self.size.unwrap_or(0);
         let expected = |alike: &dyn Fn(&Compilation) -> bool| {
             self.compilations
                 .iter()
                 .filter(|run| alike(&run.compilation))
                 .filter_map(|run| run.disk)
-                .map(|disk| disk.added.max(disk.total.saturating_sub(size)))
+                .map(|disk| match self.size {
+                    Some(size) => disk.added.max(disk.total.saturating_sub(size)),
+                    None => disk.added,
+                })
                 .max()
         };
         expected(&|run| run == compilation).or_else(|| {
@@ -4223,6 +4227,38 @@ mod tests {
             scheduler.withdraw(WaiterId(2)).is_empty(),
             "its client was answered"
         );
+    }
+
+    #[test]
+    fn a_target_of_unknown_size_reserves_what_its_build_added_not_all_it_left() {
+        let mut scheduler = scheduler(1);
+        let compilation = Compilation::new(Path::new(""), &check());
+        // A slot restored after a restart: its size is unknown until it is
+        // measured, and its latest check added 1 GiB, leaving 200 GiB.
+        scheduler.restore(
+            "/repo/.git".into(),
+            0,
+            Some(revision("old")),
+            SlotRecord {
+                compilations: vec![CompilationRun {
+                    compilation: compilation.clone(),
+                    at: now(),
+                    units: std::collections::BTreeSet::new(),
+                    build_ms: Some(1),
+                    peak_memory: Some(1),
+                    test_memory: None,
+                    disk: Some(DiskUse {
+                        added: 1 << 30,
+                        total: 200 << 30,
+                    }),
+                }],
+                ..SlotRecord::default()
+            },
+        );
+        assert_eq!(scheduler.growth(Some(0), &compilation).bytes, 1 << 30);
+        // Measured at 150 GiB, it may grow back to what that build left.
+        scheduler.slots[0].size = Some(150 << 30);
+        assert_eq!(scheduler.growth(Some(0), &compilation).bytes, 50 << 30);
     }
 
     #[test]

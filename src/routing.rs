@@ -359,7 +359,9 @@ impl Router {
 
 /// One ordering for host admission and its observational plan: hosts that
 /// would start the build now first, the one expected to build it soonest
-/// first among them, by each host's own history; then the least loaded.
+/// first among them, by each host's own history, then the least loaded.
+/// Of hosts that would make it wait, the least loaded first: how long it
+/// waits there matters more than how fast it builds.
 fn rank(
     source: &Source,
     request: &BuildRequest,
@@ -367,7 +369,7 @@ fn rank(
     capacity: &Capacity,
     assigned: usize,
     exclusive: bool,
-) -> (bool, u64, usize, bool, std::cmp::Reverse<u64>, String) {
+) -> (bool, u64, u64, bool, std::cmp::Reverse<u64>, String) {
     let status = &capacity.status;
     // Builds held for a particular busy slot, runs waiting for their kept
     // target and optional work leave a later build what it needs.
@@ -411,10 +413,17 @@ fn rank(
         .slots
         .iter()
         .any(|slot| slot.worktree.as_ref() == Some(&source.worktree));
+    let expected = capacity.expected_ms.unwrap_or(u64::MAX);
+    let load = u64::try_from(load * 1024 / status.capacity).expect("a load fits");
+    let (first, second) = if starts {
+        (expected, load)
+    } else {
+        (load, expected)
+    };
     (
         !starts,
-        capacity.expected_ms.unwrap_or(u64::MAX),
-        load * 1024 / status.capacity,
+        first,
+        second,
         !warm,
         std::cmp::Reverse(status.memory),
         host.name.clone(),
@@ -737,6 +746,42 @@ mod tests {
                 .unwrap()
                 .host,
             "local"
+        );
+    }
+
+    #[test]
+    fn of_the_hosts_that_would_make_it_wait_the_least_loaded_wins_over_the_fastest() {
+        use crate::protocol::QueuedBuild;
+        let waiting = |wait: Wait| QueuedBuild {
+            revision: revision("q"),
+            operation: request().operation,
+            who: vec!["q".into()],
+            waited_ms: 0,
+            exclusive: false,
+            urgent: false,
+            optional: false,
+            estimate_ms: None,
+            wait: Some(wait),
+        };
+        let home = TempDir::new();
+        let mut router = Router::load(&home.0).unwrap();
+        let mut hosts = [host("local", "linux", 24), host("pc", "linux", 12)];
+        // Neither starts it now: the fast host has six builds queued for its
+        // two slots, the slow one one for its eight.
+        let fast = hosts[0].1.as_mut().unwrap();
+        fast.expected_ms = Some(10_000);
+        fast.status.capacity = 2;
+        fast.status.queue = (0..6).map(|_| waiting(Wait::Queue)).collect();
+        let slow = hosts[1].1.as_mut().unwrap();
+        slow.expected_ms = Some(60_000);
+        slow.status.capacity = 8;
+        slow.status.queue = vec![waiting(Wait::Slot)];
+        assert_eq!(
+            router
+                .place(&source("/a"), &revision("a"), &request(), &hosts)
+                .unwrap()
+                .host,
+            "pc"
         );
     }
 
