@@ -63,6 +63,18 @@ pub(crate) fn changed_paths(
     run(diff).map(|paths| paths.lines().map(str::to_owned).collect())
 }
 
+/// Whether the repository whose git directory is `repository` holds tree
+/// `revision`.
+pub(crate) fn has_tree(repository: &Path, revision: &crate::snapshot::Revision) -> bool {
+    let mut exists = command(repository);
+    exists
+        .arg("--git-dir")
+        .arg(repository)
+        .args(["cat-file", "-e"])
+        .arg(format!("{revision}^{{tree}}"));
+    run(exists).is_ok()
+}
+
 /// Fixed identity and date for snapshot commits, so one tree on one parent
 /// is always one commit, in every repository.
 const COMMIT_ENVIRONMENT: [(&str, &str); 6] = [

@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
@@ -21,6 +22,10 @@ use crate::snapshot::Revision;
 
 /// How many distances [`GitDistance`] remembers before it starts over.
 const KNOWN_DISTANCES: usize = 4096;
+/// How long a tree found gone from its repository is not compared. A mirror
+/// prunes trees nothing refers to any more, which a slot may still hold, and
+/// the same tree can be pushed again later.
+const GONE_FOR: Duration = Duration::from_secs(600);
 
 /// Distances between trees from `git diff-tree`, weighed by each
 /// repository's workspace once it is known, remembered per pair of trees.
@@ -28,6 +33,9 @@ const KNOWN_DISTANCES: usize = 4096;
 pub(crate) struct GitDistance {
     known: HashMap<(PathBuf, Revision, Revision), u64>,
     workspaces: HashMap<PathBuf, Workspace>,
+    /// Trees a comparison found gone from their repository, and since when:
+    /// without this every scheduling pass asks git about them again.
+    gone: HashMap<(PathBuf, Revision), Instant>,
 }
 
 impl GitDistance {
@@ -46,9 +54,19 @@ impl GitDistance {
 }
 
 impl Distance for GitDistance {
+    /// `from` is a tree a slot or a running build holds, `to` the one a
+    /// request asks for.
     fn distance(&mut self, repository: &Path, from: &Revision, to: &Revision) -> u64 {
         if from == to {
             return 0;
+        }
+        let gone = |tree: &Revision| {
+            self.gone
+                .get(&(repository.to_owned(), tree.clone()))
+                .is_some_and(|since| since.elapsed() < GONE_FOR)
+        };
+        if gone(from) || gone(to) {
+            return u64::MAX;
         }
         let (low, high) = if from < to { (from, to) } else { (to, from) };
         let key = (repository.to_owned(), low.clone(), high.clone());
@@ -59,7 +77,22 @@ impl Distance for GitDistance {
             Ok(paths) => paths,
             // An unknown distance ranks behind every known one.
             Err(error) => {
-                log!("could not compare trees: {error}");
+                // A slot's tree the mirror pruned stays gone: it is left out
+                // for a while. The tree asked for may not have arrived yet,
+                // as for a plan before its push, and stays comparable.
+                if git::has_tree(repository, from) {
+                    log!("could not compare trees: {error}");
+                } else {
+                    log!(
+                        "tree {} is gone from {}: not compared for {} min",
+                        from.short(),
+                        repository.display(),
+                        GONE_FOR.as_secs() / 60
+                    );
+                    self.gone.retain(|_, since| since.elapsed() < GONE_FOR);
+                    self.gone
+                        .insert((repository.to_owned(), from.clone()), Instant::now());
+                }
                 return u64::MAX;
             }
         };
@@ -310,6 +343,32 @@ mod tests {
         assert_eq!(workspace.weigh(["README.md", "docs/x.md"]), 2);
         assert_eq!(workspace.weigh(["Cargo.lock"]), 6);
         assert_eq!(workspace.weigh([".cargo/config.toml", "README.md"]), 7);
+    }
+
+    #[test]
+    fn a_gone_slot_tree_is_not_compared_again_but_a_tree_yet_to_arrive_is() {
+        use crate::snapshot::tests::{git, repository};
+        let repository = repository();
+        let git_directory = repository.0.join(".git");
+        let head = Revision::of_tree(git(&repository.0, &["rev-parse", "HEAD^{tree}"]).trim());
+        let missing = Revision::of_tree("1111111111111111111111111111111111111111");
+        let mut distance = GitDistance::default();
+        // The tree asked for has not arrived: nothing is remembered as gone.
+        assert_eq!(distance.distance(&git_directory, &head, &missing), u64::MAX);
+        assert!(distance.gone.is_empty());
+        // A slot's tree that is gone is left out of comparisons.
+        assert_eq!(distance.distance(&git_directory, &missing, &head), u64::MAX);
+        assert!(
+            distance
+                .gone
+                .contains_key(&(git_directory.clone(), missing.clone()))
+        );
+        // Without asking git: with the repository removed, git would find
+        // `head` gone too.
+        std::fs::remove_dir_all(&repository.0).unwrap();
+        assert_eq!(distance.distance(&git_directory, &missing, &head), u64::MAX);
+        assert_eq!(distance.distance(&git_directory, &head, &missing), u64::MAX);
+        assert_eq!(distance.gone.len(), 1);
     }
 
     #[test]
