@@ -1295,6 +1295,7 @@ impl Daemon {
             capacity: self.config.slots,
             disk_budget: self.config.disk,
             disk_used: self.scheduler.disk_used(),
+            kept_disk: self.scheduler.disk_kept(),
             free_disk: self.scheduler.disk_space(),
             min_free: self.config.min_free,
             build_headroom: self.config.build_headroom,

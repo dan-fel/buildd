@@ -359,6 +359,15 @@ pub(crate) struct Inventory {
 }
 
 impl Inventory {
+    /// What its kept targets hold: their items' blocks.
+    pub(crate) fn kept(&self) -> u64 {
+        self.items
+            .iter()
+            .filter(|item| item.kept())
+            .map(|item| item.bytes)
+            .sum()
+    }
+
     /// Forget removed items and update the remaining inventory without
     /// walking the target again. Returns the items and bytes freed on disk;
     /// dropping the last target link also reduces `total` when an external
@@ -459,6 +468,13 @@ pub(crate) struct Evictable {
     /// including files whose external links prevent freeing their blocks.
     /// Shared files count here only once this is their last target owner.
     pub(crate) bytes: u64,
+}
+
+impl Evictable {
+    /// Whether it is a kept target, which the disk budget leaves out.
+    pub(crate) fn kept(&self) -> bool {
+        matches!(&self.kind, Kind::Unit(key) if is_kept_unit(key))
+    }
 }
 
 /// One file's blocks shared by several evictable items. They leave the
@@ -587,6 +603,12 @@ const KEPT: &str = ".kept";
 /// everything again, and eviction gives it up whole.
 pub(crate) fn kept_unit(name: &str) -> String {
     format!("{KEPT}/{name}")
+}
+
+/// Whether unit key `key` names a kept target, as [`kept_unit`] makes them.
+pub(crate) fn is_kept_unit(key: &str) -> bool {
+    key.strip_prefix(KEPT)
+        .is_some_and(|name| name.starts_with('/'))
 }
 
 /// The profile directories under `target`, for the host and each target

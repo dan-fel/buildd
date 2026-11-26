@@ -18,7 +18,9 @@ pub struct Config {
     /// Disk the targets of all slots, of every repository, may keep together
     /// between builds, in bytes, plus what running builds add before their
     /// slots are measured. Eviction restores it while builds go on starting;
-    /// they wait for it only when nothing idle can be given up.
+    /// they wait for it only when nothing idle can be given up. Kept
+    /// targets, which runs keep between them on purpose, come on top: they
+    /// are given up only to keep `min_free`.
     pub disk: u64,
     /// Disk the volume holding the home keeps free, in bytes. A build starts
     /// only while this, what running builds reserve and what it is expected

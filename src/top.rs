@@ -331,8 +331,13 @@ fn host_lines(name: &str, os: &str, status: &Status) -> Vec<Line<'static>> {
     } else {
         memory
     };
+    let kept = if status.kept_disk > 0 {
+        format!(" +{} kept", gib(status.kept_disk))
+    } else {
+        String::new()
+    };
     let disk = Span::from(format!(
-        " · cache {:.1}/{}",
+        " · cache {:.1}/{}{kept}",
         gib_number(status.disk_used),
         gib(status.disk_budget),
     ));
@@ -1049,6 +1054,7 @@ mod tests {
                 capacity: 2,
                 disk_budget: 40 << 30,
                 disk_used: 24 << 30,
+                kept_disk: 0,
                 free_disk: Some(10 << 30),
                 min_free: 15 << 30,
                 build_headroom: 0,

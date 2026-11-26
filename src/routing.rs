@@ -465,6 +465,7 @@ mod tests {
                     unmeasured_memory: None,
                     disk_budget: 20,
                     disk_used: 0,
+                    kept_disk: 0,
                     free_disk: Some(30),
                     min_free: 15,
                     build_headroom: 0,

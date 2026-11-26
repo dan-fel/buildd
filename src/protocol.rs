@@ -430,11 +430,15 @@ pub struct Status {
     /// Builds that run at once, and slots per repository.
     pub capacity: usize,
     /// Disk the targets of all slots may keep together, in bytes, and what
-    /// they kept when last measured.
+    /// they kept when last measured, kept targets aside.
     #[serde(default)]
     pub disk_budget: u64,
     #[serde(default)]
     pub disk_used: u64,
+    /// What kept targets hold besides, in bytes: runs keep them between
+    /// runs on purpose, and the budget leaves them out.
+    #[serde(default)]
+    pub kept_disk: u64,
     /// Disk free on the volume holding the slots, in bytes, when it could be
     /// read, and the floor below which idle slots give up what builds used
     /// longest ago.

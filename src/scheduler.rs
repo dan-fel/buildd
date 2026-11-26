@@ -320,6 +320,9 @@ struct Slot {
     /// Its target's disk usage when last measured, less what it gave up
     /// since.
     size: Option<u64>,
+    /// Of `size`, what its kept targets hold, which the disk budget leaves
+    /// out: a run into one keeps it between runs on purpose.
+    kept: u64,
     /// The compilation of its latest build and its target's measured size
     /// when that build started, while that build is the only one since the
     /// measurement: the next measurement tells what it added.
@@ -469,6 +472,16 @@ impl Slot {
         expected(&|run| run == compilation).or_else(|| {
             expected(&|run| run.prefix == compilation.prefix && run.command == compilation.command)
         })
+    }
+
+    /// Its target holds what `inventory` found, or an unknown amount.
+    fn sized(&mut self, inventory: Option<&Inventory>) {
+        self.size = inventory.map(|inventory| inventory.total);
+        self.kept = inventory.map_or(0, Inventory::kept);
+        assert!(
+            self.kept <= self.size.unwrap_or(0),
+            "kept targets are part of their target"
+        );
     }
 
     fn persist(&self) -> Effect {
@@ -752,6 +765,7 @@ impl<D: Distance> Scheduler<D> {
             unmeasured: 1,
             idle_since: Instant::now(),
             size: None,
+            kept: 0,
             growing: None,
             inventory: None,
             maintenance_error: None,
@@ -1283,7 +1297,7 @@ impl<D: Distance> Scheduler<D> {
             slot.units.clear();
             slot.passed.clear();
             slot.compilations.clear();
-            slot.size = None;
+            slot.sized(None);
             slot.growing = None;
             slot.inventory = None;
             slot.maintenance_error = None;
@@ -1362,7 +1376,7 @@ impl<D: Distance> Scheduler<D> {
                     }));
                 }
                 slot.duplicated = Some(crates);
-                slot.size = Some(inventory.total);
+                slot.sized(Some(&inventory));
                 if let Some((compilation, before)) = slot.growing.take() {
                     slot.grew(
                         compilation,
@@ -1376,7 +1390,7 @@ impl<D: Distance> Scheduler<D> {
                 slot.inventory = Some(inventory);
             }
             Err(error) => {
-                slot.size = None;
+                slot.sized(None);
                 slot.growing = None;
                 slot.inventory = None;
                 slot.maintenance_error = Some(error);
@@ -1390,21 +1404,37 @@ impl<D: Distance> Scheduler<D> {
         effects
     }
 
-    /// What the slots' targets hold together, as last measured.
+    /// What the slots' targets hold together, as last measured, kept
+    /// targets aside: what the disk budget bounds.
     pub(crate) fn disk_used(&self) -> u64 {
-        self.slots.iter().filter_map(|slot| slot.size).sum()
+        self.slots
+            .iter()
+            .filter_map(|slot| Some(slot.size? - slot.kept))
+            .sum()
+    }
+
+    /// What the slots' kept targets hold together, as last measured.
+    pub(crate) fn disk_kept(&self) -> u64 {
+        self.slots
+            .iter()
+            .filter(|slot| slot.size.is_some())
+            .map(|slot| slot.kept)
+            .sum()
     }
 
     /// Chooses what idle slots give up to cover `shortage`: what builds used
-    /// longest ago first, across every measured idle slot but `keep`. None
-    /// while an eviction is under way, or when no such slot has anything to
-    /// give up. The slots it chooses from are busy until [`Self::evicted`].
+    /// longest ago first, across every measured idle slot but `keep`. Kept
+    /// targets are outside the budget: they go only to cover the floor,
+    /// after everything else. None while an eviction is under way, or when
+    /// no such slot has anything to give up. The slots it chooses from are
+    /// busy until [`Self::evicted`].
     pub(crate) fn evict(&mut self, shortage: Shortage, keep: Option<usize>) -> Option<Effect> {
         let needed = shortage.needed();
         assert!(needed > 0, "an eviction covers a shortage");
         if self.evicting.is_some() {
             return None;
         }
+        let floor = shortage.under_floor > 0;
         let mut candidates = self
             .slots
             .iter()
@@ -1416,7 +1446,10 @@ impl<D: Distance> Scheduler<D> {
                     .items
                     .iter()
                     .enumerate()
-                    .map(move |(item, evictable)| (slot.last_use(evictable), index, item))
+                    .filter(move |(_, evictable)| floor || !evictable.kept())
+                    .map(move |(item, evictable)| {
+                        ((evictable.kept(), slot.last_use(evictable)), index, item)
+                    })
             })
             .collect::<Vec<_>>();
         candidates.sort_unstable();
@@ -1446,7 +1479,9 @@ impl<D: Distance> Scheduler<D> {
                 break;
             }
             let inventory = self.slots[index].inventory.as_ref().expect("listed above");
-            bytes += inventory.items[item].bytes;
+            if !inventory.items[item].kept() {
+                bytes += inventory.items[item].bytes;
+            }
             freed += inventory.items[item].freeable;
             for file in linked.get(&(index, item)).into_iter().flatten() {
                 let owners = remaining.get_mut(&(index, *file)).expect("listed above");
@@ -1521,7 +1556,7 @@ impl<D: Distance> Scheduler<D> {
                 // What is left is unknown until it is measured again.
                 slot.unmeasured = slot.unmeasured.max(1);
                 slot.idle_since = Instant::now();
-                slot.size = None;
+                slot.sized(None);
                 slot.maintenance_error = Some(error);
                 continue;
             }
@@ -1539,7 +1574,7 @@ impl<D: Distance> Scheduler<D> {
                 }
             }
             freed += released;
-            slot.size = Some(inventory.total);
+            slot.sized(Some(&inventory));
             slot.duplicated = Some(inventory.duplicated_crates());
             slot.inventory = Some(inventory);
             if forgotten {
@@ -2588,6 +2623,7 @@ impl<D: Distance> Scheduler<D> {
             unmeasured: 0,
             idle_since: Instant::now(),
             size: None,
+            kept: 0,
             growing: None,
             inventory: None,
             maintenance_error: None,
@@ -4173,6 +4209,65 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_target_is_outside_the_budget_and_goes_last_for_the_floor() {
+        let unit = "debug/1111111111111111".to_owned();
+        // One idle slot of 100 bytes: a 20-byte unit and an 80-byte kept
+        // target, against a 50-byte budget.
+        let slot = || {
+            let mut scheduler = scheduler(1);
+            scheduler.disk_budget = 50;
+            scheduler.restore(
+                "/repo/.git".into(),
+                0,
+                Some(revision("old")),
+                SlotRecord::default(),
+            );
+            let [Effect::Measure(idle)] =
+                &scheduler.measurement_due(Instant::now() + MEASURE_QUIET)[..]
+            else {
+                panic!("the restored slot is measured in a quiet period");
+            };
+            let mut held = inventory(std::slice::from_ref(&unit), 20);
+            held.items.push(Evictable {
+                paths: vec!["/target/.kept/release".into()],
+                kind: Kind::Unit(kept_unit("release")),
+                written: SystemTime::UNIX_EPOCH,
+                freeable: 80,
+                bytes: 80,
+            });
+            held.total += 80;
+            let measured = scheduler.measured(idle.key, Ok(held));
+            assert!(
+                !measured
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::Evict(_))),
+                "within the budget: {measured:?}"
+            );
+            scheduler
+        };
+        let mut scheduler = slot();
+        assert_eq!(scheduler.disk_used(), 20);
+        assert_eq!(scheduler.disk_kept(), 80);
+        // For the budget the kept target is never given up.
+        let eviction = scheduler.evict(over_budget(30), None).unwrap();
+        assert_eq!(removed(&eviction), [(0, vec![unit.clone()])]);
+        // For the floor it goes, after everything else.
+        let mut scheduler = slot();
+        let floor = |under_floor| Shortage {
+            over_budget: 0,
+            under_floor,
+        };
+        let eviction = scheduler.evict(floor(10), None).unwrap();
+        assert_eq!(removed(&eviction), [(0, vec![unit.clone()])]);
+        let mut scheduler = slot();
+        let eviction = scheduler.evict(floor(30), None).unwrap();
+        assert_eq!(
+            removed(&eviction),
+            [(0, vec![unit.clone(), ".kept/release".into()])]
+        );
+    }
+
+    #[test]
     fn eviction_starts_while_another_slot_is_still_measured() {
         let mut scheduler = scheduler(2);
         scheduler.disk_budget = 50;
@@ -4580,6 +4675,7 @@ mod tests {
                     capacity: scheduler.capacity,
                     disk_budget: scheduler.disk_budget,
                     disk_used: scheduler.disk_used(),
+                    kept_disk: scheduler.disk_kept(),
                     free_disk: scheduler.free_disk,
                     min_free: scheduler.min_free,
                     build_headroom: scheduler.build_headroom,

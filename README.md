@@ -102,7 +102,8 @@ optional work, which runs only while the host has no other work: any build
 someone asks for stops it, and it continues from what it compiled once the
 host is idle again. A run into a kept target there keeps that target at the
 branch's latest commit, so a release of that commit finds nothing left to
-compile:
+compile. Kept targets come on top of `disk_gib`: eviction gives one up only
+to keep the volume's free-disk floor, after everything else:
 
 ```toml
 [[prewarm]]

@@ -452,6 +452,7 @@ mod tests {
             capacity: 1,
             disk_budget: 1,
             disk_used: 0,
+            kept_disk: 0,
             free_disk: None,
             min_free: 0,
             build_headroom: 0,

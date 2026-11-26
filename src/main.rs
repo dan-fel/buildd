@@ -663,6 +663,7 @@ fn status(home: &Path) -> Result<ExitCode, String> {
         capacity,
         disk_budget,
         disk_used,
+        kept_disk,
         free_disk,
         min_free,
         build_headroom,
@@ -683,8 +684,13 @@ fn status(home: &Path) -> Result<ExitCode, String> {
             format!("{} free{below}", gib(free))
         },
     );
+    let kept = if kept_disk > 0 {
+        format!(" and {} in kept targets", gib(kept_disk))
+    } else {
+        String::new()
+    };
     println!(
-        "{capacity} slots, build disk: {} of {}{}, jobs: {idle_jobs} of {jobs} idle, \
+        "{capacity} slots, build disk: {} of {}{kept}{}, jobs: {idle_jobs} of {jobs} idle, \
          memory reserved: {} of {}, disk: {disk} (floor {}){}",
         gib(disk_used),
         gib(disk_budget),
