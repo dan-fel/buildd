@@ -188,9 +188,10 @@ pub struct BuildRequest {
     /// them again, and starts nothing else until urgent work is done.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub urgent: bool,
-    /// Optional work, such as prewarming a branch: it waits behind every
-    /// other build and starts only while another slot stays free. A build
-    /// anyone else asks for is no longer optional.
+    /// Optional work, such as prewarming a branch: it runs only while the
+    /// host has no other work and another slot stays free, and stops and is
+    /// queued again when other work arrives. A build anyone else asks for
+    /// is no longer optional.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub optional: bool,
 }
@@ -332,9 +333,10 @@ pub enum Message {
     Waiting { wait: Wait },
     /// Cargo runs for `revision` in `slot`.
     Started { revision: Revision, slot: String },
-    /// Urgent work on the host stopped the running build; it is queued
-    /// again and starts over, with a new [`Message::Started`], once urgent
-    /// work is done. Output so far belongs to the stopped run.
+    /// Urgent work on the host, or for optional work any other work,
+    /// stopped the running build; it is queued again and starts over, with a
+    /// new [`Message::Started`], once that work is done. Output so far
+    /// belongs to the stopped run.
     Preempted { slot: String },
     /// A line of Cargo's standard output: JSON messages (diagnostics, the
     /// final build message) and test output; for `run`, of the command's.
@@ -718,6 +720,8 @@ pub enum Wait {
     Kept { slot: String },
     /// It waits behind earlier builds that wait.
     Queue,
+    /// Optional work waits for the host to have no other work.
+    Idle,
     /// It is expected to need `needed` bytes at its peak, more than the
     /// `available` bytes running builds leave of the memory budget.
     Memory { needed: u64, available: u64 },
@@ -753,6 +757,7 @@ impl std::fmt::Display for Wait {
             Self::Urgent => f.write_str("waiting for urgent work on this host"),
             Self::Kept { slot } => write!(f, "waiting for slot {slot}, which keeps its target"),
             Self::Queue => f.write_str("waiting behind earlier builds"),
+            Self::Idle => f.write_str("optional: waiting for the host to have no other work"),
             Self::Memory { needed, available } => write!(
                 f,
                 "waiting for memory: needs {}, {} available",
@@ -946,8 +951,8 @@ pub enum EventKind {
         operation: Operation,
         revision: Revision,
     },
-    /// Urgent work stopped `who`'s running build in `slot`; it is queued
-    /// again.
+    /// Urgent work, or for optional work any other work, stopped `who`'s
+    /// running build in `slot`; it is queued again.
     Preempted {
         slot: String,
         who: Vec<String>,

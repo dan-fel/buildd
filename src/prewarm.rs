@@ -9,12 +9,12 @@
 //!                                daemon as optional work
 //! ```
 //!
-//! Optional work waits behind every other build and leaves a slot free; a
-//! newer commit's builds replace queued older ones, as for any worktree.
-//! A run into a kept target keeps that target at the branch's latest
-//! commit, so a later run of the same commit into it, such as a release,
-//! finds nothing to compile; urgent work stops it and continues from what
-//! it compiled.
+//! Optional work runs only while the host has no other work and leaves a
+//! slot free; any other work stops it, and it continues from what it
+//! compiled once the host is idle again. A newer commit's builds replace
+//! queued older ones, as for any worktree. A run into a kept target keeps
+//! that target at the branch's latest commit, so a later run of the same
+//! commit into it, such as a release, finds nothing to compile.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

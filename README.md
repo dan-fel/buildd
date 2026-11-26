@@ -55,7 +55,7 @@ worktree C ─┘                     └─ SSH → remote daemon
 
 Memory reservations use past peaks, not OS limits. By default, an unfamiliar
 compilation runs alone to learn its memory needs. Optional branch prewarming
-can prepare caches while the host has spare capacity.
+can prepare caches while the host is otherwise idle.
 
 ## Use other machines
 
@@ -98,10 +98,11 @@ target counts toward the slot's disk and is evicted whole when it is the
 least recently used.
 
 A `[[prewarm]]` entry in `config.toml` builds each new commit of a branch as
-optional work, waiting behind every other build. A run into a kept target
-there keeps that target at the branch's latest commit, so a release of that
-commit finds nothing left to compile, and urgent work stops the prewarm and
-continues from what it compiled:
+optional work, which runs only while the host has no other work: any build
+someone asks for stops it, and it continues from what it compiled once the
+host is idle again. A run into a kept target there keeps that target at the
+branch's latest commit, so a release of that commit finds nothing left to
+compile:
 
 ```toml
 [[prewarm]]

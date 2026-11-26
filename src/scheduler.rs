@@ -184,7 +184,8 @@ pub(crate) enum Effect {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Stop {
     Withdrawn,
-    /// Urgent work needs the host.
+    /// Urgent work needs the host, or other work needs it before optional
+    /// work.
     Preempted,
     Failed(String),
 }
@@ -285,8 +286,8 @@ enum State {
         /// Cargo succeeded and its executables are being copied out.
         copying: bool,
         cancelled: bool,
-        /// Urgent work stopped it: once it exits it is queued again, unless
-        /// nobody waits for it any more.
+        /// Urgent work, or for optional work any other work, stopped it: once
+        /// it exits it is queued again, unless nobody waits for it any more.
         preempted: bool,
         /// Measured peak, or None while learning under the host's reservation.
         memory: Option<u64>,
@@ -1096,9 +1097,9 @@ impl<D: Distance> Scheduler<D> {
         else {
             panic!("only running jobs exit");
         };
-        // A build stopped for urgent work runs again for whoever still
-        // waits, unless a resource failure stopped it too; what its stopped
-        // run did tells nothing.
+        // A build stopped for urgent work, or optional work stopped for
+        // other work, runs again for whoever still waits, unless a resource
+        // failure stopped it too; what its stopped run did tells nothing.
         let requeue = preempted && !cancelled && !job.waiters.is_empty();
         let test_ms = testing_at
             .filter(|_| job.operation.command.runs_tests())
@@ -1597,36 +1598,40 @@ impl<D: Distance> Scheduler<D> {
             }
         }
         // Urgent work has the host: every other running build stops, and is
-        // queued again once it exits.
+        // queued again once it exits. Optional work has only what the host
+        // would leave idle: it stops, and is queued again, as soon as any
+        // other work arrives.
         let urgent = self.urgent();
-        if urgent {
-            for (id, job) in &mut self.jobs {
-                if job.urgent {
-                    continue;
-                }
-                let State::Running {
-                    slot,
-                    cancelled: false,
-                    preempted: preempted @ false,
-                    ..
-                } = &mut job.state
-                else {
-                    continue;
-                };
-                *preempted = true;
-                let name = slot_name(&self.slots[*slot].repository, self.slots[*slot].index);
-                effects.push(Effect::Cancel {
-                    job: *id,
-                    reason: Stop::Preempted,
-                });
-                effects.extend(job.send_all(&Message::Preempted { slot: name.clone() }));
-                effects.push(Effect::Report(EventKind::Preempted {
-                    slot: name,
-                    who: job.who(),
-                    operation: job.operation.clone(),
-                    revision: job.revision.clone(),
-                }));
+        let ordinary = self
+            .jobs
+            .values()
+            .any(|job| !job.optional() && !job.cancelled());
+        for (id, job) in &mut self.jobs {
+            if !(urgent && !job.urgent || ordinary && job.optional()) {
+                continue;
             }
+            let State::Running {
+                slot,
+                cancelled: false,
+                preempted: preempted @ false,
+                ..
+            } = &mut job.state
+            else {
+                continue;
+            };
+            *preempted = true;
+            let name = slot_name(&self.slots[*slot].repository, self.slots[*slot].index);
+            effects.push(Effect::Cancel {
+                job: *id,
+                reason: Stop::Preempted,
+            });
+            effects.extend(job.send_all(&Message::Preempted { slot: name.clone() }));
+            effects.push(Effect::Report(EventKind::Preempted {
+                slot: name,
+                who: job.who(),
+                operation: job.operation.clone(),
+                revision: job.revision.clone(),
+            }));
         }
         let mut waits = HashMap::new();
         self.disk_wait = self.keep_disk(None, &mut effects);
@@ -1648,12 +1653,6 @@ impl<D: Distance> Scheduler<D> {
         // to take there: a later build waiting for that slot waits for them
         // too.
         let mut claimed = HashMap::<usize, u64>::new();
-        // Optional work starts only while no other build waits and another
-        // slot stays free for one that arrives.
-        let others_wait = self
-            .jobs
-            .values()
-            .any(|job| job.queued() && !job.optional());
         // Reasons belong to this pass. Remember earlier holds only to avoid
         // reporting the same decision again while it remains valid.
         let previously_held = self
@@ -1676,8 +1675,10 @@ impl<D: Distance> Scheduler<D> {
                 rest = Some(Wait::Slot);
                 break;
             }
-            if self.jobs[&id].optional() && (others_wait || self.capacity - busy < 2) {
-                waits.insert(id, if others_wait { Wait::Queue } else { Wait::Slot });
+            // Optional work starts only on a host with no other work, and
+            // leaves a slot free for work that arrives while it stops.
+            if self.jobs[&id].optional() && (ordinary || self.capacity - busy < 2) {
+                waits.insert(id, if ordinary { Wait::Idle } else { Wait::Slot });
                 continue;
             }
             // An exclusive build is a host-wide queue barrier. Do not let
@@ -2338,14 +2339,16 @@ impl<D: Distance> Scheduler<D> {
             && (self
                 .jobs
                 .values()
-                .any(|job| job.queued() && !job.optional())
+                .any(|job| !job.optional() && !job.cancelled())
                 || self
                     .capacity
                     .saturating_sub(self.slots.iter().filter(|slot| slot.busy()).count())
                     < 2)
         {
             notes.push(
-                "optional work must leave another slot free and wait behind ordinary builds".into(),
+                "optional work runs only while this host has no other work and another slot \
+                 stays free, and stops when other work arrives"
+                    .into(),
             );
         }
         if let Some(reserved) = self.memory_hold(capacity.peak_memory, self.memory_in_use()) {
@@ -2978,41 +2981,68 @@ mod tests {
     }
 
     #[test]
-    fn optional_work_waits_behind_other_builds_and_leaves_a_slot_free() {
+    fn optional_work_runs_only_on_an_idle_host_and_stops_when_other_work_arrives() {
         let mut scheduler = scheduler(3);
         known_check_memory(&mut scheduler, "/repo/.git");
-        let [(running, ..)] = starts(&submit(&mut scheduler, 1, "/a", "a1"))[..] else {
-            panic!("a build starts in an idle slot");
+        // The host has nothing else to do: optional work starts.
+        let [(prewarm, ..)] = starts(&submit_optional(&mut scheduler, 1, "/p", "p1"))[..] else {
+            panic!("optional work starts on an idle host");
         };
-        // Two slots are idle: optional work may take one.
-        assert_eq!(
-            starts(&submit_optional(&mut scheduler, 2, "/p", "p1")).len(),
-            1
+        // A build someone asks for starts in the slot left free, and the
+        // optional build stops, to be queued again once it exits.
+        let arrived = submit(&mut scheduler, 2, "/a", "a1");
+        let [(running, ..)] = starts(&arrived)[..] else {
+            panic!("{arrived:?}");
+        };
+        assert!(arrived.contains(&Effect::Cancel {
+            job: prewarm,
+            reason: Stop::Preempted,
+        }));
+        assert!(matches!(sent(&arrived, 1)[..], [Message::Preempted { .. }]));
+        assert!(
+            reports(&arrived)
+                .iter()
+                .any(|report| matches!(report, EventKind::Preempted { .. }))
         );
-        // One is left: it stays free for a build someone asks for.
-        assert!(starts(&submit_optional(&mut scheduler, 3, "/q", "q1")).is_empty());
-        assert_eq!(starts(&submit(&mut scheduler, 4, "/b", "b1")).len(), 1);
-        // A queued build waits behind the optional one until someone asks
-        // for the optional one too.
-        assert!(starts(&submit(&mut scheduler, 5, "/c", "c1")).is_empty());
+        let stopped = scheduler.exited(
+            prewarm,
+            &Outcome::Signaled { signal: 15 },
+            None,
+            BuildReport::default(),
+        );
+        assert!(starts(&stopped).is_empty(), "{stopped:?}");
         let (_, queue) = scheduler.status(|_| 0);
-        let order = queue
-            .iter()
-            .map(|build| build.revision.to_string())
-            .collect::<Vec<_>>();
-        assert_eq!(order, ["c1", "q1"], "optional work queues last");
-        submit(&mut scheduler, 6, "/q", "q1");
-        let (_, queue) = scheduler.status(|_| 0);
-        assert_eq!(queue[0].revision.to_string(), "q1", "joined: ordinary work");
-        let next = scheduler.exited(running, &ok(), None, BuildReport::default());
-        let next = complete_measurements(&mut scheduler, next);
-        assert_eq!(starts(&next)[0].2, "q1");
+        assert_eq!(queue[0].wait, Some(Wait::Idle));
+        // Once the host is idle again, it continues.
+        let idle = scheduler.exited(running, &ok(), None, BuildReport::default());
+        let idle = complete_measurements(&mut scheduler, idle);
+        assert_eq!(starts(&idle)[0].2, "p1");
+    }
+
+    #[test]
+    fn optional_work_someone_asks_for_is_ordinary_and_is_not_stopped() {
+        let mut scheduler = scheduler(3);
+        known_check_memory(&mut scheduler, "/repo/.git");
+        let [(prewarm, ..)] = starts(&submit_optional(&mut scheduler, 1, "/p", "p1"))[..] else {
+            panic!("optional work starts on an idle host");
+        };
+        // Someone asks for the same build: it serves them, and keeps running
+        // when other work arrives.
+        assert!(starts(&submit(&mut scheduler, 2, "/p", "p1")).is_empty());
+        let arrived = submit(&mut scheduler, 3, "/a", "a1");
+        assert_eq!(starts(&arrived).len(), 1);
+        assert!(
+            !arrived
+                .iter()
+                .any(|effect| matches!(effect, Effect::Cancel { job, .. } if *job == prewarm)),
+            "{arrived:?}"
+        );
     }
 
     #[test]
     fn cache_exclusion_counts_against_optional_work_and_release_starts_it() {
-        let mut scheduler = scheduler(3);
-        for repository in ["/repo/.git", "/b1/.git", "/p1/.git"] {
+        let mut scheduler = scheduler(2);
+        for repository in ["/repo/.git", "/p1/.git"] {
             known_check_memory(&mut scheduler, repository);
         }
         let [(running, ..)] = starts(&submit(&mut scheduler, 1, "/a", "a1"))[..] else {
@@ -3022,37 +3052,27 @@ mod tests {
         measure_all(&mut scheduler, 1);
         let name = scheduler.status(|_| 0).0[0].name.clone();
         let acquired = scheduler.cache_acquire(&name).unwrap();
-        for (waiter, tree, optional) in [(2, "b1", false), (3, "p1", true)] {
-            let mut source = source(&format!("/{tree}"));
-            source.repository = PathBuf::from(format!("/{tree}/.git"));
-            let effects = scheduler.submit(Submission {
-                waiter: WaiterId(waiter),
-                source,
-                revision: revision(tree),
-                operation: check(),
-                label: None,
-                copy_to: None,
-                rerun_all: false,
-                exclusive: false,
-                urgent: false,
-                optional,
-            });
-            assert_eq!(starts(&effects).len(), usize::from(!optional));
-        }
+        let mut source = source("/p1");
+        source.repository = PathBuf::from("/p1/.git");
+        let effects = scheduler.submit(Submission {
+            waiter: WaiterId(2),
+            source,
+            revision: revision("p1"),
+            operation: check(),
+            label: None,
+            copy_to: None,
+            rerun_all: false,
+            exclusive: false,
+            urgent: false,
+            optional: true,
+        });
+        // The cache owner holds one of two slots: optional work would take
+        // the last free one.
+        assert!(starts(&effects).is_empty());
         let ready = scheduler.cache_release(acquired, false);
         let started = starts(&ready);
         assert_eq!(started.len(), 1);
         assert_eq!(started[0].2, "p1");
-        assert_eq!(
-            scheduler
-                .status(|_| 0)
-                .0
-                .iter()
-                .filter(|slot| slot.build.is_some())
-                .count(),
-            2,
-            "cache exclusion is released and optional work leaves one slot free"
-        );
     }
 
     #[test]

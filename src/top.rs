@@ -500,6 +500,9 @@ fn queued_lines(
                 .yellow(),
             );
         }
+        Some(Wait::Idle) => {
+            details.push(Span::from(" · optional, until the host is idle").dark_gray());
+        }
         Some(Wait::Slot | Wait::Exclusive | Wait::Urgent | Wait::Queue) | None => {}
     }
     if let Some(estimate) = build.estimate_ms {
