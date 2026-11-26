@@ -77,8 +77,11 @@ enum Event {
         operation: Operation,
         reply: Sender<Capacity>,
     },
+    /// What admission would decide for `submission`, whose tree may not
+    /// have `arrived` yet.
     Forecast {
         submission: Submission,
+        arrived: bool,
         reply: Sender<Forecast>,
     },
     Activity {
@@ -454,23 +457,30 @@ impl Connection {
                         copy_destination_here(directory, &self.home)?;
                     }
                     let repository = mirror_path(&self.home, &request.project)?;
-                    self.forecast(Submission {
-                        waiter: self.waiter,
-                        source: Source {
-                            repository,
-                            worktree: request.worktree,
-                            prefix: request.prefix,
-                            index: PathBuf::new(),
+                    // Asked here, once: a plan usually comes before the tree
+                    // is pushed, and comparing a missing tree with every slot
+                    // would cost the scheduler two git runs per slot.
+                    let arrived = git::has_tree(&repository, &request.revision);
+                    self.forecast(
+                        Submission {
+                            waiter: self.waiter,
+                            source: Source {
+                                repository,
+                                worktree: request.worktree,
+                                prefix: request.prefix,
+                                index: PathBuf::new(),
+                            },
+                            revision: request.revision,
+                            operation: request.operation,
+                            label: request.label,
+                            copy_to: request.copy_to,
+                            rerun_all: request.rerun_all,
+                            exclusive: request.exclusive,
+                            urgent: request.urgent,
+                            optional: request.optional,
                         },
-                        revision: request.revision,
-                        operation: request.operation,
-                        label: request.label,
-                        copy_to: request.copy_to,
-                        rerun_all: request.rerun_all,
-                        exclusive: request.exclusive,
-                        urgent: request.urgent,
-                        optional: request.optional,
-                    })
+                        arrived,
+                    )
                 });
                 let _ = write_line(&mut stream, &forecast);
             }
@@ -495,10 +505,14 @@ impl Connection {
         capacity.recv().map_err(|_| "daemon ended".to_owned())
     }
 
-    fn forecast(&self, submission: Submission) -> Result<Forecast, String> {
+    fn forecast(&self, submission: Submission, arrived: bool) -> Result<Forecast, String> {
         let (reply, forecast) = crossbeam_channel::bounded(1);
         self.events
-            .send(Event::Forecast { submission, reply })
+            .send(Event::Forecast {
+                submission,
+                arrived,
+                reply,
+            })
             .map_err(|_| "daemon ended")?;
         forecast.recv().map_err(|_| "daemon ended".to_owned())
     }
@@ -544,18 +558,22 @@ impl Connection {
                                     copy_destination_here(directory, &self.home)
                                 })
                                 .and_then(|()| {
-                                    self.forecast(Submission {
-                                        waiter: self.waiter,
-                                        source: source.clone(),
-                                        revision: revision.clone(),
-                                        operation: request.operation.clone(),
-                                        label: request.label.clone(),
-                                        copy_to: request.copy_to.clone(),
-                                        rerun_all: request.rerun_all,
-                                        exclusive: request.exclusive,
-                                        urgent: request.urgent,
-                                        optional: request.optional,
-                                    })
+                                    // Its snapshot is in the repository.
+                                    self.forecast(
+                                        Submission {
+                                            waiter: self.waiter,
+                                            source: source.clone(),
+                                            revision: revision.clone(),
+                                            operation: request.operation.clone(),
+                                            label: request.label.clone(),
+                                            copy_to: request.copy_to.clone(),
+                                            rerun_all: request.rerun_all,
+                                            exclusive: request.exclusive,
+                                            urgent: request.urgent,
+                                            optional: request.optional,
+                                        },
+                                        true,
+                                    )
                                 })
                         } else {
                             let remote = self
@@ -1360,7 +1378,11 @@ impl Daemon {
                     });
                     Vec::new()
                 }
-                Event::Forecast { submission, reply } => {
+                Event::Forecast {
+                    submission,
+                    arrived,
+                    reply,
+                } => {
                     let capacity = Capacity {
                         peak_memory: self.scheduler.forecast_memory(
                             &submission.source.repository,
@@ -1379,7 +1401,7 @@ impl Daemon {
                         ),
                         status: self.status(),
                     };
-                    let _ = reply.send(self.scheduler.forecast(&submission, capacity));
+                    let _ = reply.send(self.scheduler.forecast(&submission, capacity, arrived));
                     Vec::new()
                 }
                 Event::Activity { reply } => {

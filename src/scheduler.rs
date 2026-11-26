@@ -429,7 +429,7 @@ impl Slot {
         }
     }
 
-    /// Its latest build of `compilation` left its target at `disk`.
+    /// Its latest build of `compilation` added `disk` to its target.
     fn grew(&mut self, compilation: Compilation, disk: DiskUse) {
         match self
             .compilations
@@ -454,23 +454,16 @@ impl Slot {
         }
     }
 
-    /// What a build of `compilation` is expected to add to its target, as
-    /// far as its history tells: the larger of what the latest measured
-    /// build of the compilation (else of the same command in the same
-    /// directory) added, and how far the target is below the size that
-    /// build left. For a target of unknown size, as after a restart, what
-    /// that build added: counting the target as empty would reserve all of
-    /// it again.
-    fn growth(&self, compilation: &Compilation) -> Option<u64> {
+    /// What the latest measured build of `compilation` added to its
+    /// target, else the most a build of the same command in the same
+    /// directory added.
+    fn added(&self, compilation: &Compilation) -> Option<u64> {
         let expected = |alike: &dyn Fn(&Compilation) -> bool| {
             self.compilations
                 .iter()
                 .filter(|run| alike(&run.compilation))
                 .filter_map(|run| run.disk)
-                .map(|disk| match self.size {
-                    Some(size) => disk.added.max(disk.total.saturating_sub(size)),
-                    None => disk.added,
-                })
+                .map(|disk| disk.added)
                 .max()
         };
         expected(&|run| run == compilation).or_else(|| {
@@ -594,6 +587,10 @@ pub(crate) struct Scheduler<D> {
     slots: Vec<Slot>,
     /// Per repository, how compile time grows with the units compiled.
     compile_cost: HashMap<PathBuf, CompileCost>,
+    /// Per repository, what each compiled unit a slot holds takes on disk,
+    /// as the latest measurement of a slot holding it found: unit keys name
+    /// the same unit in every slot.
+    unit_bytes: HashMap<PathBuf, HashMap<String, u64>>,
     /// The eviction under way.
     evicting: Option<Eviction>,
     /// The latest eviction took what builds used in the last ten minutes.
@@ -707,6 +704,7 @@ impl<D: Distance> Scheduler<D> {
             waiting: HashMap::new(),
             slots: Vec::new(),
             compile_cost: HashMap::new(),
+            unit_bytes: HashMap::new(),
             evicting: None,
             undersized: false,
             disk_budget: config.disk,
@@ -1386,10 +1384,15 @@ impl<D: Distance> Scheduler<D> {
                         compilation,
                         DiskUse {
                             added: inventory.total.saturating_sub(before),
-                            total: inventory.total,
                         },
                     );
                     effects.push(slot.persist());
+                }
+                let sizes = self.unit_bytes.entry(slot.repository.clone()).or_default();
+                for item in &inventory.items {
+                    if let Kind::Unit(unit) = &item.kind {
+                        sizes.insert(unit.clone(), item.bytes);
+                    }
                 }
                 slot.inventory = Some(inventory);
             }
@@ -1539,6 +1542,7 @@ impl<D: Distance> Scheduler<D> {
         let recent = SystemTime::now() - IN_USE;
         let (mut freed, mut caches, mut units, mut test_files, mut in_use) = (0, 0, 0, 0, 0);
         let mut names = Vec::new();
+        let mut removed_units = Vec::new();
         let mut effects = Vec::new();
         for (key, result) in results {
             let (_, items) = chosen
@@ -1573,6 +1577,7 @@ impl<D: Distance> Scheduler<D> {
                     Kind::Unit(unit) => {
                         units += 1;
                         forgotten |= slot.units.remove(&unit).is_some();
+                        removed_units.push((slot.repository.clone(), unit));
                     }
                     Kind::TestFiles => test_files += 1,
                 }
@@ -1587,6 +1592,16 @@ impl<D: Distance> Scheduler<D> {
             names.push(slot_name(&slot.repository, slot.index));
         }
         self.undersized = in_use > 0;
+        // A unit no slot holds any more takes nothing on disk.
+        for (repository, unit) in removed_units {
+            let held = self
+                .slots
+                .iter()
+                .any(|slot| slot.repository == repository && slot.units.contains_key(&unit));
+            if !held && let Some(sizes) = self.unit_bytes.get_mut(&repository) {
+                sizes.remove(&unit);
+            }
+        }
         effects.push(Effect::Report(EventKind::Evicted {
             shortage,
             freed,
@@ -1780,7 +1795,8 @@ impl<D: Distance> Scheduler<D> {
                     continue;
                 }
             };
-            let growth = self.growth(chosen, &Compilation::of(&self.jobs[&id]));
+            let job = &self.jobs[&id];
+            let growth = self.growth(&job.repository, chosen, &Compilation::of(job));
             // All callers, including exits, measurements and cache releases,
             // make the same disk decision before a slot becomes busy again.
             self.disk_wait = self.keep_disk(Some((growth, chosen)), &mut effects);
@@ -1956,13 +1972,29 @@ impl<D: Distance> Scheduler<D> {
         effects
     }
 
-    /// What a build of `compilation` is expected to add to slot `slot`, or
-    /// to a new slot when None: its history there, else the host's
-    /// headroom for a build without history.
-    fn growth(&self, slot: Option<usize>, compilation: &Compilation) -> Growth {
-        match slot.and_then(|slot| self.slots[slot].growth(compilation)) {
-            Some(bytes) => Growth {
-                bytes,
+    /// What a build of `compilation` in `repository` is expected to add to
+    /// slot `slot`, or to a new slot when None: what it added there when
+    /// last measured, else the host's headroom for a build without history;
+    /// and at least what the units it needs and the slot lacks take where
+    /// a measurement found them. Only the compilation's own history names
+    /// those units.
+    fn growth(&self, repository: &Path, slot: Option<usize>, compilation: &Compilation) -> Growth {
+        let (needed, known) = needed(&self.slots, repository, compilation);
+        let lacking = match self.unit_bytes.get(repository) {
+            Some(sizes) if known => needed
+                .iter()
+                .filter(|unit| slot.is_none_or(|slot| !self.slots[slot].units.contains_key(**unit)))
+                .filter_map(|unit| sizes.get(*unit))
+                .sum(),
+            _ => 0,
+        };
+        match slot.and_then(|slot| self.slots[slot].added(compilation)) {
+            Some(added) => Growth {
+                bytes: added.max(lacking),
+                measured: true,
+            },
+            None if lacking > self.build_headroom => Growth {
+                bytes: lacking,
                 measured: true,
             },
             None => Growth {
@@ -2188,7 +2220,7 @@ impl<D: Distance> Scheduler<D> {
 
     /// What a build of `operation` is expected to add to the slot it takes:
     /// the least any slot of its repository expects, as the warm slot it
-    /// prefers usually has its history; without history, the headroom.
+    /// prefers usually needs least; in a new slot without one.
     pub(crate) fn forecast_growth(
         &self,
         repository: &Path,
@@ -2198,10 +2230,11 @@ impl<D: Distance> Scheduler<D> {
         let compilation = Compilation::new(prefix, operation);
         self.slots
             .iter()
-            .filter(|slot| slot.repository == repository)
-            .filter_map(|slot| slot.growth(&compilation))
+            .enumerate()
+            .filter(|(_, slot)| slot.repository == repository)
+            .map(|(index, _)| self.growth(repository, Some(index), &compilation).bytes)
             .min()
-            .unwrap_or(self.build_headroom)
+            .unwrap_or_else(|| self.growth(repository, None, &compilation).bytes)
     }
 
     /// What running builds reserve for their output.
@@ -2271,13 +2304,15 @@ impl<D: Distance> Scheduler<D> {
             .and_then(|run| run.build_ms)
     }
 
-    /// The same cache evidence and ordering used by `choose_slot`. Reading
-    /// a forecast may populate the distance cache, but never changes slots,
-    /// jobs, queue order, admission or compilation history.
+    /// The same cache evidence and ordering used by `choose_slot`, comparing
+    /// each slot's tree with `revision` when it is here to compare: a plan
+    /// can ask about a tree before it is pushed. Reading a forecast may
+    /// populate the distance cache, but never changes slots, jobs, queue
+    /// order, admission or compilation history.
     fn slot_plans(
         &mut self,
         repository: &Path,
-        revision: &Revision,
+        revision: Option<&Revision>,
         compilation: &Compilation,
         include_busy: bool,
     ) -> Vec<(usize, SlotPlan)> {
@@ -2291,8 +2326,8 @@ impl<D: Distance> Scheduler<D> {
                 .iter()
                 .filter(|unit| !slot.units.contains_key(**unit))
                 .count() as u64;
-            let distance = slot.revision.as_ref().and_then(|from| {
-                let distance = self.distance.distance(repository, from, revision);
+            let distance = slot.revision.as_ref().zip(revision).and_then(|(from, to)| {
+                let distance = self.distance.distance(repository, from, to);
                 (distance != u64::MAX).then_some(distance)
             });
             let wait = match slot.job {
@@ -2353,10 +2388,18 @@ impl<D: Distance> Scheduler<D> {
             .map(|expected| expected.saturating_sub(elapsed))
     }
 
-    pub(crate) fn forecast(&mut self, submission: &Submission, capacity: Capacity) -> Forecast {
+    /// What admission would decide for `submission` now, without queueing
+    /// it. Its tree is compared with the slots' only when it `arrived`.
+    pub(crate) fn forecast(
+        &mut self,
+        submission: &Submission,
+        capacity: Capacity,
+        arrived: bool,
+    ) -> Forecast {
         let repository = &submission.source.repository;
         let compilation = Compilation::new(&submission.source.prefix, &submission.operation);
-        let plans = self.slot_plans(repository, &submission.revision, &compilation, true);
+        let revision = arrived.then_some(&submission.revision);
+        let plans = self.slot_plans(repository, revision, &compilation, true);
         let mut notes = Vec::new();
         let status = &capacity.status;
         if status.draining {
@@ -2507,7 +2550,7 @@ impl<D: Distance> Scheduler<D> {
                 free,
                 floor: self.min_free,
                 running: self.disk_reserved(),
-                build: Some(self.growth(target, &compilation)),
+                build: Some(self.growth(repository, target, &compilation)),
             };
             if !headroom.covered() {
                 notes.push(format!("disk admission: {headroom}"));
@@ -2585,7 +2628,7 @@ impl<D: Distance> Scheduler<D> {
                 };
             }
         }
-        let plans = self.slot_plans(&repository, &revision, &compilation, false);
+        let plans = self.slot_plans(&repository, Some(&revision), &compilation, false);
         if let Some((index, plan)) = plans.iter().find(|(_, plan)| plan.available) {
             let work = plan
                 .missing_units
@@ -4030,7 +4073,7 @@ mod tests {
         };
         scheduler.exited(second, &ok(), None, BuildReport::default());
         let measured = measure_total(&mut scheduler, SlotKey(0), 4);
-        let added = DiskUse { added: 1, total: 4 };
+        let added = DiskUse { added: 1 };
         assert!(measured.iter().any(|effect| matches!(
             effect,
             Effect::Persist { record, .. } if record.compilations[0].disk == Some(added)
@@ -4044,7 +4087,7 @@ mod tests {
         measure_total(&mut scheduler, SlotKey(0), 4);
         assert_eq!(
             scheduler.slots[0].compilations[0].disk,
-            Some(DiskUse { added: 0, total: 4 })
+            Some(DiskUse { added: 0 })
         );
         // Another kind of build has no history in the slot.
         assert!(
@@ -4063,24 +4106,11 @@ mod tests {
             Some(DiskWait::Headroom(Headroom { build: Some(growth), .. })) if *growth == unknown
         ));
         scheduler.withdraw(WaiterId(4));
-        // A slot below the size its build left grows back to it.
+        // Its target's size says nothing about what this build adds: other
+        // selections leave and lose their own units there.
         scheduler.slots[0].size = Some(1);
-        assert!(starts(&submit(&mut scheduler, 5, "/a", "a5")).is_empty());
-        assert_eq!(
-            scheduler.disk_wait(),
-            Some(&DiskWait::Headroom(Headroom {
-                free: 6,
-                floor: 5,
-                running: 0,
-                build: Some(Growth {
-                    bytes: 3,
-                    measured: true
-                }),
-            }))
-        );
-        scheduler.observe_disk(Some(8));
-        assert_eq!(starts(&scheduler.maintain()).len(), 1);
-        assert_eq!(scheduler.disk_reserved(), 3);
+        assert_eq!(starts(&submit(&mut scheduler, 5, "/a", "a5")).len(), 1);
+        assert_eq!(scheduler.disk_reserved(), 0);
     }
 
     #[test]
@@ -4230,35 +4260,83 @@ mod tests {
     }
 
     #[test]
-    fn a_target_of_unknown_size_reserves_what_its_build_added_not_all_it_left() {
-        let mut scheduler = scheduler(1);
+    fn a_build_reserves_what_it_added_or_what_its_slot_lacks_not_what_others_left() {
+        let mut scheduler = scheduler(2);
         let compilation = Compilation::new(Path::new(""), &check());
-        // A slot restored after a restart: its size is unknown until it is
-        // measured, and its latest check added 1 GiB, leaving 200 GiB.
-        scheduler.restore(
-            "/repo/.git".into(),
-            0,
-            Some(revision("old")),
-            SlotRecord {
-                compilations: vec![CompilationRun {
-                    compilation: compilation.clone(),
-                    at: now(),
-                    units: std::collections::BTreeSet::new(),
-                    build_ms: Some(1),
-                    peak_memory: Some(1),
-                    test_memory: None,
-                    disk: Some(DiskUse {
-                        added: 1 << 30,
-                        total: 200 << 30,
-                    }),
-                }],
-                ..SlotRecord::default()
-            },
+        let (small, large) = ("debug/1111111111111111", "debug/2222222222222222");
+        // Both slots ran the check, which uses both units; the first added
+        // 1 GiB when last measured, after other selections left 200 GiB
+        // there. A restored slot's size is unknown until it is measured.
+        for (index, added) in [(0, Some(1 << 30)), (1, None)] {
+            scheduler.restore(
+                "/repo/.git".into(),
+                index,
+                Some(revision("old")),
+                SlotRecord {
+                    compilations: vec![CompilationRun {
+                        compilation: compilation.clone(),
+                        at: now(),
+                        units: [small, large].into_iter().map(str::to_owned).collect(),
+                        build_ms: Some(1),
+                        peak_memory: Some(1),
+                        test_memory: None,
+                        disk: added.map(|added| DiskUse { added }),
+                    }],
+                    units: [small, large]
+                        .into_iter()
+                        .map(|unit| {
+                            (
+                                unit.to_owned(),
+                                LastUse {
+                                    at: now(),
+                                    after: 0,
+                                },
+                            )
+                        })
+                        .collect(),
+                    ..SlotRecord::default()
+                },
+            );
+        }
+        assert_eq!(
+            scheduler
+                .growth(Path::new("/repo/.git"), Some(0), &compilation)
+                .bytes,
+            1 << 30,
+            "an unmeasured target reserves what its build added, not 200 GiB"
         );
-        assert_eq!(scheduler.growth(Some(0), &compilation).bytes, 1 << 30);
-        // Measured at 150 GiB, it may grow back to what that build left.
-        scheduler.slots[0].size = Some(150 << 30);
-        assert_eq!(scheduler.growth(Some(0), &compilation).bytes, 50 << 30);
+        // Measured: the first slot lost the large unit, which the second
+        // holds at 30 GiB.
+        let unit = |key: &str, bytes: u64| Evictable {
+            paths: vec![PathBuf::from(format!("/target/{key}"))],
+            kind: Kind::Unit(key.to_owned()),
+            written: SystemTime::UNIX_EPOCH,
+            freeable: bytes,
+            bytes,
+        };
+        let held = |items: Vec<Evictable>| Inventory {
+            total: items.iter().map(|item| item.bytes).sum::<u64>() + (200 << 30),
+            items,
+            shared: Vec::new(),
+        };
+        scheduler.slots[0].units.remove(large);
+        let due = scheduler.measurement_due(Instant::now() + MEASURE_QUIET);
+        assert_eq!(measures(&due), [0, 1]);
+        scheduler.measured(SlotKey(0), Ok(held(vec![unit(small, 5 << 30)])));
+        scheduler.measured(
+            SlotKey(1),
+            Ok(held(vec![unit(small, 5 << 30), unit(large, 30 << 30)])),
+        );
+        let growth = |scheduler: &Scheduler<Table>, slot| {
+            scheduler
+                .growth(Path::new("/repo/.git"), slot, &compilation)
+                .bytes
+        };
+        assert_eq!(growth(&scheduler, Some(0)), 30 << 30);
+        // The second lacks nothing and has no measured addition: headroom.
+        assert_eq!(growth(&scheduler, Some(1)), scheduler.build_headroom);
+        // A new slot lacks both units.
+        assert_eq!(growth(&scheduler, None), 35 << 30);
     }
 
     #[test]
@@ -4698,6 +4776,15 @@ mod tests {
             tree: &str,
             operation: Operation,
         ) -> Forecast {
+            forecast_of(scheduler, tree, operation, true)
+        }
+
+        fn forecast_of(
+            scheduler: &mut Scheduler<Table>,
+            tree: &str,
+            operation: Operation,
+            arrived: bool,
+        ) -> Forecast {
             let submission = Submission {
                 waiter: WaiterId(900),
                 source: source("/planning"),
@@ -4744,7 +4831,7 @@ mod tests {
                     draining: false,
                 },
             };
-            scheduler.forecast(&submission, capacity)
+            scheduler.forecast(&submission, capacity, arrived)
         }
 
         #[test]
@@ -4855,6 +4942,16 @@ mod tests {
                 .unwrap();
             assert!(slot.source_work.is_none());
             assert!(slot.compile_ms.is_none());
+        }
+
+        #[test]
+        fn a_plan_for_a_tree_not_pushed_yet_compares_no_slot() {
+            let mut scheduler = checked_and_tested();
+            measure_all(&mut scheduler, 1);
+            let pending = forecast_of(&mut scheduler, "c1", check(), false);
+            assert!(pending.slots.iter().all(|slot| slot.source_work.is_none()));
+            let pushed = forecast_of(&mut scheduler, "c1", check(), true);
+            assert!(pushed.slots.iter().any(|slot| slot.source_work.is_some()));
         }
 
         #[test]

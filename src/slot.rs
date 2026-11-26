@@ -75,12 +75,10 @@ pub(crate) struct CompilationRun {
     pub(crate) disk: Option<DiskUse>,
 }
 
-/// A slot's target after one build, in bytes: what the build added, and
-/// what the target held then.
+/// What one build added to its slot's target, in bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DiskUse {
     pub(crate) added: u64,
-    pub(crate) total: u64,
 }
 
 /// A slot directory a daemon left behind.
