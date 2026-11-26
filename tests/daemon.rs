@@ -1268,6 +1268,20 @@ fn withdrawing_during_upload_stops_git_and_its_ssh_child() {
         0,
         "withdrawn before submission"
     );
+    // The client went away; the host did not give the build up.
+    wait_until("the coordinator records the withdrawal", || {
+        client::waits(hosts.local.connect(), 1)
+            .unwrap()
+            .all
+            .requests
+            == 1
+    });
+    let waits = client::waits(hosts.local.connect(), 1).unwrap();
+    assert_eq!(
+        (waits.withdrawn, waits.rejected, waits.passed_on),
+        (1, 0, 0),
+        "{waits:?}"
+    );
 }
 
 impl Drop for Daemon {

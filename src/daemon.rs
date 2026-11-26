@@ -835,6 +835,9 @@ impl Connection {
             (Ok(()), Some(reason), _) => Ended::Refused(reason),
             (Ok(()), None, Some(last)) => Ended::Last(last),
             (Ok(()), None, None) => Ended::Withdrawn,
+            // Withdrawal stops the transfer or the SSH session, which fails
+            // it; the host gave nothing up.
+            (Err(_), ..) if remote::withdrawn(stream) => Ended::Withdrawn,
             (Err(reason), ..) if !started => Ended::Refused(reason),
             (Err(reason), ..) => Ended::Last(Message::Rejected { reason }),
         }

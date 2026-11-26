@@ -24,6 +24,11 @@ pub(crate) fn kill_session(child: &Child) {
     unreachable!("a daemon on Windows starts no SSH session");
 }
 
+pub(crate) fn withdrawn(requester: &UnixStream) -> bool {
+    let _ = requester;
+    unreachable!("a daemon on Windows sends no build to another machine");
+}
+
 pub(crate) fn cache(
     _home: &Path,
     remote: &Remote,

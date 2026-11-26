@@ -80,6 +80,29 @@ pub(crate) fn kill_session(child: &Child) {
     let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
 }
 
+/// Whether the client on `requester` went away. A client sends nothing
+/// after its request, so its socket holds at most the end of its stream.
+pub(crate) fn withdrawn(requester: &crate::socket::UnixStream) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let mut byte = 0_u8;
+    // SAFETY: peek into one writable byte without blocking or consuming
+    // input from the requester's Unix socket.
+    let received = unsafe {
+        libc::recv(
+            requester.as_raw_fd(),
+            (&raw mut byte).cast(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    received == 0
+        || (received == -1
+            && !matches!(
+                std::io::Error::last_os_error().kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ))
+}
+
 const CACHE_REQUEST_TIME: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub(crate) fn cache(
