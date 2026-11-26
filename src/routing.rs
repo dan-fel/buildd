@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 
 use crate::cargo::Operation;
 use crate::config::Remote;
-use crate::protocol::{BuildRequest, Capacity, Forecast, Host, HostPlan, Plan};
+use crate::protocol::{BuildRequest, Capacity, Forecast, Host, HostPlan, Plan, Wait};
 use crate::snapshot::{Revision, Source};
 
 pub(crate) struct Router {
@@ -341,7 +341,8 @@ impl Router {
                 let reason = if existing {
                     "keeps equal or superseding work with its accepted placement"
                 } else {
-                    "current automatic routing order: immediate capacity, load, worktree affinity, memory budget"
+                    "current automatic routing order: immediate capacity, expected build time, load, \
+                     worktree affinity, memory budget"
                 };
                 (Some(host), reason.into())
             }
@@ -356,8 +357,9 @@ impl Router {
     }
 }
 
-/// One ordering for host admission and its observational plan. These are
-/// scheduling factors, not a prediction of end-to-end completion time.
+/// One ordering for host admission and its observational plan: hosts that
+/// would start the build now first, the one expected to build it soonest
+/// first among them, by each host's own history; then the least loaded.
 fn rank(
     source: &Source,
     request: &BuildRequest,
@@ -365,14 +367,23 @@ fn rank(
     capacity: &Capacity,
     assigned: usize,
     exclusive: bool,
-) -> (bool, usize, bool, std::cmp::Reverse<u64>, String) {
+) -> (bool, u64, usize, bool, std::cmp::Reverse<u64>, String) {
     let status = &capacity.status;
+    // Builds held for a particular busy slot, runs waiting for their kept
+    // target and optional work leave a later build what it needs.
+    let holding = status
+        .queue
+        .iter()
+        .filter(|queued| {
+            !queued.optional && queued.wait.as_ref().is_none_or(Wait::holds_later_work)
+        })
+        .count();
     let observed = status
         .slots
         .iter()
         .filter(|slot| slot.build.is_some() || slot.chore.is_some())
         .count()
-        + status.queue.len();
+        + holding;
     let load = observed.max(assigned);
     let reserved = capacity
         .peak_memory
@@ -386,7 +397,7 @@ fn rank(
             .any(|slot| slot.build.as_ref().is_some_and(|build| build.exclusive))
         && (!request.exclusive || load == 0)
         && status.idle_jobs > 0
-        && status.queue.is_empty()
+        && holding == 0
         && (capacity.peak_memory.is_some() || status.unmeasured_memory.is_some() || load == 0)
         && status.memory_in_use.saturating_add(reserved) <= status.memory
         && status.disk_wait.is_none()
@@ -402,6 +413,7 @@ fn rank(
         .any(|slot| slot.worktree.as_ref() == Some(&source.worktree));
     (
         !starts,
+        capacity.expected_ms.unwrap_or(u64::MAX),
         load * 1024 / status.capacity,
         !warm,
         std::cmp::Reverse(status.memory),
@@ -456,6 +468,7 @@ mod tests {
             Ok(Capacity {
                 peak_memory: Some(2),
                 disk_growth: 0,
+                expected_ms: None,
                 status: Status {
                     jobs: 2,
                     idle_jobs: 2,
@@ -647,6 +660,84 @@ mod tests {
             .place(&source("/a"), &revision("a"), &request(), &hosts)
             .unwrap();
         assert_eq!(placed.host, "pc");
+    }
+
+    #[test]
+    fn builds_held_for_a_slot_kept_target_or_idle_host_do_not_hold_later_work() {
+        use crate::protocol::{Hold, QueuedBuild};
+        let queued = |wait: Wait, optional: bool| QueuedBuild {
+            revision: revision("q"),
+            operation: request().operation,
+            who: vec!["q".into()],
+            waited_ms: 0,
+            exclusive: false,
+            urgent: false,
+            optional,
+            estimate_ms: None,
+            wait: Some(wait),
+        };
+        let home = TempDir::new();
+        let mut router = Router::load(&home.0).unwrap();
+        let mut hosts = [host("local", "linux", 12), host("pc", "linux", 24)];
+        for (_, capacity) in &mut hosts {
+            capacity.as_mut().unwrap().status.capacity = 4;
+        }
+        hosts[0].1.as_mut().unwrap().status.queue = vec![
+            queued(
+                Wait::Warm {
+                    hold: Hold {
+                        slot: "repo/0".into(),
+                        wait_ms: 1,
+                        cold_ms: 2,
+                    },
+                },
+                false,
+            ),
+            queued(
+                Wait::Kept {
+                    slot: "repo/1".into(),
+                },
+                false,
+            ),
+            queued(Wait::Idle, true),
+            queued(Wait::Slot, true),
+        ];
+        // The other host waits for a free slot: only the first starts now.
+        hosts[1].1.as_mut().unwrap().status.queue = vec![queued(Wait::Slot, false)];
+        assert_eq!(
+            router
+                .place(&source("/a"), &revision("a"), &request(), &hosts)
+                .unwrap()
+                .host,
+            "local"
+        );
+    }
+
+    #[test]
+    fn of_the_hosts_that_start_now_the_one_expected_to_build_sooner_wins() {
+        let home = TempDir::new();
+        let mut router = Router::load(&home.0).unwrap();
+        let mut hosts = [host("local", "linux", 24), host("pc", "linux", 12)];
+        hosts[0].1.as_mut().unwrap().expected_ms = Some(60_000);
+        hosts[1].1.as_mut().unwrap().expected_ms = Some(10_000);
+        assert_eq!(
+            router
+                .place(&source("/a"), &revision("a"), &request(), &hosts)
+                .unwrap()
+                .host,
+            "pc",
+            "sooner beats more memory"
+        );
+        // A host that never built the repository is not expected to be
+        // faster than one that did.
+        hosts[1].1.as_mut().unwrap().expected_ms = None;
+        assert_eq!(
+            router
+                .place(&source("/b"), &revision("b"), &request(), &hosts)
+                .unwrap()
+                .host,
+            "local"
+        );
     }
 
     #[test]

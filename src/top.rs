@@ -1115,6 +1115,7 @@ mod tests {
                     waited_ms: 2100,
                     exclusive: false,
                     urgent: false,
+                    optional: false,
                     estimate_ms: Some(40_000),
                     wait: Some(Wait::Warm {
                         hold: Hold {

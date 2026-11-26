@@ -2225,20 +2225,36 @@ impl<D: Distance> Scheduler<D> {
     /// build of its compilation, or the average of builds of the same
     /// command in the same directory.
     fn estimate(&self, job: &Job) -> Option<u64> {
-        let compilation = Compilation::of(job);
-        if let Some(ms) = self.compilation_time(&job.repository, &compilation) {
+        self.compilation_estimate(&job.repository, &Compilation::of(job))
+    }
+
+    fn compilation_estimate(&self, repository: &Path, compilation: &Compilation) -> Option<u64> {
+        if let Some(ms) = self.compilation_time(repository, compilation) {
             return Some(ms);
         }
         average(
             self.slots
                 .iter()
-                .filter(|slot| slot.repository == job.repository)
+                .filter(|slot| slot.repository == repository)
                 .flat_map(|slot| &slot.compilations)
                 .filter(|run| {
                     run.compilation.prefix == compilation.prefix
                         && run.compilation.command == compilation.command
                 }),
         )
+    }
+
+    /// How long a build of `operation` is expected to take here, as the
+    /// queue orders builds, for a build of the repository nothing more is
+    /// known about: what a build of it typically takes.
+    pub(crate) fn forecast_time(
+        &self,
+        repository: &Path,
+        prefix: &Path,
+        operation: &Operation,
+    ) -> Option<u64> {
+        self.compilation_estimate(repository, &Compilation::new(prefix, operation))
+            .or_else(|| typical(&self.slots, repository))
     }
 
     fn compilation_time(&self, repository: &Path, compilation: &Compilation) -> Option<u64> {
@@ -2763,6 +2779,7 @@ impl<D: Distance> Scheduler<D> {
                     waited_ms: job.waited_ms(),
                     exclusive: job.exclusive,
                     urgent: job.urgent,
+                    optional: job.optional(),
                     estimate_ms: self.estimate(job),
                     wait: job.wait.clone(),
                 }
@@ -4659,6 +4676,7 @@ mod tests {
             };
             let (slots, queue) = scheduler.status(|_| 1);
             let capacity = Capacity {
+                expected_ms: None,
                 disk_growth: scheduler.forecast_growth(
                     &submission.source.repository,
                     &submission.source.prefix,

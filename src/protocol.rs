@@ -255,6 +255,12 @@ pub struct Capacity {
     /// Output this compilation is expected to add to its slot, in bytes.
     #[serde(default)]
     pub disk_growth: u64,
+    /// How long a build of this compilation is expected to take on this
+    /// host, as its queue orders builds: the latest successful build of it,
+    /// else the average of its command's, else of every build of its
+    /// repository. None without builds of the repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_ms: Option<u64>,
 }
 
 /// A point-in-time explanation, never a reservation or an accepted build.
@@ -700,6 +706,9 @@ pub struct QueuedBuild {
     /// Urgent work: it goes ahead of everything else on the host.
     #[serde(default)]
     pub urgent: bool,
+    /// Only optional work waits for it: other work goes first.
+    #[serde(default)]
+    pub optional: bool,
     /// How long it is expected to take, from earlier builds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate_ms: Option<u64>,
@@ -737,6 +746,22 @@ pub enum Wait {
 }
 
 impl Wait {
+    /// Whether a build waiting for this reason keeps a build asked for after
+    /// it from starting: it waits for capacity that one needs too, rather
+    /// than for a particular busy slot or the host to be idle.
+    #[must_use]
+    pub fn holds_later_work(&self) -> bool {
+        match self {
+            Self::Slot
+            | Self::Exclusive
+            | Self::Urgent
+            | Self::Queue
+            | Self::Memory { .. }
+            | Self::Disk { .. } => true,
+            Self::Kept { .. } | Self::Warm { .. } | Self::Idle => false,
+        }
+    }
+
     /// Whether `other` is the same reason, whatever its current numbers:
     /// a client hears again only when the reason changes.
     #[must_use]

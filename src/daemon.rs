@@ -690,20 +690,26 @@ impl Connection {
             urgent: request.urgent,
             optional: request.optional,
         };
-        self.submit(stream, reader, submission);
+        drop(reader);
+        // The daemon that asked places the build again if this one refuses.
+        if let Ended::Refused(reason) = self.submit(&mut stream, submission) {
+            let _ = write_line(&mut stream, &Message::Rejected { reason });
+        }
+        let _ = stream.shutdown(std::net::Shutdown::Both);
     }
 
-    /// Forwards the already captured tree to its selected host.
+    /// Forwards the already captured tree to `remote`, and its messages to
+    /// the client: every one, unless `remote` gives the build up before
+    /// starting it, which another host may then build.
     fn build_remotely(
-        self,
-        mut stream: UnixStream,
-        reader: BufReader<UnixStream>,
-        request: BuildRequest,
+        &self,
+        stream: &mut UnixStream,
+        request: &BuildRequest,
         remote: &Remote,
-        source: Source,
-        revision: snapshot::Revision,
-    ) {
-        let label = request.label.or_else(|| {
+        source: &Source,
+        revision: &snapshot::Revision,
+    ) -> Ended {
+        let label = request.label.clone().or_else(|| {
             source
                 .worktree
                 .file_name()
@@ -714,9 +720,9 @@ impl Connection {
             revision: revision.clone(),
             worktree: source.worktree.clone(),
             prefix: source.prefix.clone(),
-            operation: request.operation,
+            operation: request.operation.clone(),
             label,
-            copy_to: request.copy_to,
+            copy_to: request.copy_to.clone(),
             rerun_all: request.rerun_all,
             exclusive: request.exclusive,
             urgent: request.urgent,
@@ -728,47 +734,61 @@ impl Connection {
             remote.name,
             remote.ssh
         );
-        let _ = write_line(&mut stream, &Message::Stderr { line: pushing });
-        let mut writer = match stream.try_clone() {
-            Ok(writer) => writer,
-            Err(error) => {
+        let _ = write_line(stream, &Message::Stderr { line: pushing });
+        let (mut writer, watched) = match (stream.try_clone(), stream.try_clone()) {
+            (Ok(writer), Ok(watched)) => (writer, watched),
+            (Err(error), _) | (_, Err(error)) => {
                 log!("could not write to a client: {error}");
-                return;
+                return Ended::Answered;
             }
         };
+        let mut started = false;
+        let mut refused = None;
         let built = remote::build(
             remote,
-            &source,
-            &revision,
+            source,
+            revision,
             revision_request,
-            &stream,
+            stream,
             |child| {
                 // The end of the client's stream withdraws the build there.
                 let child = Arc::clone(child);
-                let mut reader = reader
-                    .get_ref()
-                    .try_clone()
-                    .expect("client stream was cloned");
+                let mut watched = watched.try_clone().expect("client stream was cloned");
                 let _ = std::thread::Builder::new()
                     .name("buildd-client-watch".into())
                     .spawn(move || {
                         let mut buffer = [0; 256];
-                        while matches!(reader.read(&mut buffer), Ok(read) if read > 0) {}
+                        while matches!(watched.read(&mut buffer), Ok(read) if read > 0) {}
                         let mut child = child.lock().expect("child cannot panic");
                         if matches!(child.try_wait(), Ok(None)) {
                             remote::kill_session(&child);
                         }
                     });
             },
-            |message| write_line(&mut writer, message).is_ok(),
+            |message| match message {
+                Message::Rejected { reason } if !started => {
+                    refused = Some(reason.clone());
+                    false
+                }
+                message => {
+                    started |= matches!(message, Message::Started { .. });
+                    write_line(&mut writer, message).is_ok()
+                }
+            },
         );
-        if let Err(reason) = built {
-            let _ = write_line(&mut stream, &Message::Rejected { reason });
+        match (built, refused) {
+            (Ok(()), Some(reason)) => Ended::Refused(reason),
+            (Ok(()), None) => Ended::Answered,
+            (Err(reason), _) if !started => Ended::Refused(reason),
+            (Err(reason), _) => {
+                let _ = write_line(stream, &Message::Rejected { reason });
+                Ended::Answered
+            }
         }
-        let _ = stream.shutdown(std::net::Shutdown::Both);
     }
 
     fn build(self, mut stream: UnixStream, reader: BufReader<UnixStream>, request: BuildRequest) {
+        drop(reader);
         let prepared = self.capture(&request);
         let (source, revision) = match prepared {
             Ok(prepared) => prepared,
@@ -794,96 +814,127 @@ impl Connection {
             return;
         }
         let project = slot::project_name(&source.repository);
-        let observations = std::thread::scope(|scope| {
-            let asked = hosts
-                .into_iter()
-                .filter(|host| request.accepts_host(host))
-                .map(|host| {
-                    let project = &project;
-                    let source = &source;
-                    let operation = &request.operation;
-                    let connection = &self;
-                    scope.spawn(move || {
-                        let capacity = if host.name == "local" {
-                            connection.capacity(
-                                source.repository.clone(),
-                                source.prefix.clone(),
-                                operation.clone(),
-                            )
-                        } else {
-                            let remote = connection
-                                .remotes
-                                .iter()
-                                .find(|remote| remote.name == host.name)
-                                .expect("configured host");
-                            remote::capacity(
-                                remote,
-                                project.clone(),
-                                source.prefix.clone(),
-                                operation.clone(),
-                            )
-                        };
-                        (host, capacity)
+        // Hosts that gave the build up before starting it, and why.
+        let mut refusals = Vec::<(String, String)>::new();
+        loop {
+            let observations = std::thread::scope(|scope| {
+                let asked = hosts
+                    .iter()
+                    .filter(|host| request.accepts_host(host))
+                    .filter(|host| !refusals.iter().any(|(name, _)| *name == host.name))
+                    .map(|host| {
+                        let project = &project;
+                        let source = &source;
+                        let operation = &request.operation;
+                        let connection = &self;
+                        scope.spawn(move || {
+                            let capacity = if host.name == "local" {
+                                connection.capacity(
+                                    source.repository.clone(),
+                                    source.prefix.clone(),
+                                    operation.clone(),
+                                )
+                            } else {
+                                let remote = connection
+                                    .remotes
+                                    .iter()
+                                    .find(|remote| remote.name == host.name)
+                                    .expect("configured host");
+                                remote::capacity(
+                                    remote,
+                                    project.clone(),
+                                    source.prefix.clone(),
+                                    operation.clone(),
+                                )
+                            };
+                            (host.clone(), capacity)
+                        })
                     })
-                })
-                .collect::<Vec<_>>();
-            asked
-                .into_iter()
-                .map(|asked| asked.join().expect("host probe cannot panic"))
-                .collect::<Vec<_>>()
-        });
-        let placement = match self.router.lock().expect("router cannot panic").place(
-            &source,
-            &revision,
-            &request,
-            &observations,
-        ) {
-            Ok(placement) => placement,
-            Err(reason) => {
+                    .collect::<Vec<_>>();
+                asked
+                    .into_iter()
+                    .map(|asked| asked.join().expect("host probe cannot panic"))
+                    .collect::<Vec<_>>()
+            });
+            let placement = match self.router.lock().expect("router cannot panic").place(
+                &source,
+                &revision,
+                &request,
+                &observations,
+            ) {
+                Ok(placement) => placement,
+                Err(reason) => {
+                    let refused = refusals
+                        .iter()
+                        .map(|(host, reason)| format!("; {host} refused it: {reason}"))
+                        .collect::<String>();
+                    let reason = format!("{reason}{refused}");
+                    let _ = write_line(&mut stream, &Message::Rejected { reason });
+                    break;
+                }
+            };
+            let ended = if placement.host == "local" {
+                if let Some(directory) = &request.copy_to
+                    && let Err(reason) = copy_destination_here(directory, &self.home)
+                {
+                    let _ = write_line(&mut stream, &Message::Rejected { reason });
+                    break;
+                }
+                self.submit(
+                    &mut stream,
+                    Submission {
+                        waiter: self.waiter,
+                        source: source.clone(),
+                        revision: revision.clone(),
+                        operation: request.operation.clone(),
+                        label: request.label.clone(),
+                        copy_to: request.copy_to.clone(),
+                        rerun_all: request.rerun_all,
+                        exclusive: request.exclusive,
+                        urgent: request.urgent,
+                        optional: request.optional,
+                    },
+                )
+            } else {
+                let remote = self
+                    .remotes
+                    .iter()
+                    .find(|remote| remote.name == placement.host)
+                    .expect("placed on configured host");
+                self.build_remotely(&mut stream, &request, remote, &source, &revision)
+            };
+            let Ended::Refused(reason) = ended else {
+                break;
+            };
+            refusals.push((placement.host.clone(), reason));
+            let others = hosts.iter().any(|host| {
+                request.accepts_host(host) && !refusals.iter().any(|(name, _)| *name == host.name)
+            });
+            if !others {
+                // The only host it could go to refused it: say that alone.
+                let reason = match &refusals[..] {
+                    [(_, reason)] => reason.clone(),
+                    refusals => refusals
+                        .iter()
+                        .map(|(host, reason)| format!("{host}: {reason}"))
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                };
                 let _ = write_line(&mut stream, &Message::Rejected { reason });
-                return;
+                break;
             }
-        };
-        if placement.host != "local" {
-            let remote = self
-                .remotes
-                .iter()
-                .find(|remote| remote.name == placement.host)
-                .expect("placed on configured host")
-                .clone();
-            self.build_remotely(stream, reader, request, &remote, source, revision);
-            return;
+            let (host, reason) = refusals.last().expect("pushed above");
+            let line = format!("buildd: {host} gave the build up before starting it: {reason}");
+            let _ = write_line(&mut stream, &Message::Stderr { line });
         }
-        if let Some(directory) = &request.copy_to
-            && let Err(reason) = copy_destination_here(directory, &self.home)
-        {
-            let _ = write_line(&mut stream, &Message::Rejected { reason });
-            return;
-        }
-        let submission = Submission {
-            waiter: self.waiter,
-            source,
-            revision,
-            operation: request.operation,
-            label: request.label,
-            copy_to: request.copy_to,
-            rerun_all: request.rerun_all,
-            exclusive: request.exclusive,
-            urgent: request.urgent,
-            optional: request.optional,
-        };
-        self.submit(stream, reader, submission);
+        let _ = stream.shutdown(std::net::Shutdown::Both);
     }
 
     /// Hands `submission` to the scheduler and passes its messages to the
     /// client until the last one; the end of the client's stream withdraws
-    /// it.
-    fn submit(
-        self,
-        mut stream: UnixStream,
-        mut reader: BufReader<UnixStream>,
-        submission: Submission,
-    ) {
+    /// it. A rejection before the build started is not passed on: the
+    /// caller decides who builds it then.
+    fn submit(&self, stream: &mut UnixStream, submission: Submission) -> Ended {
         let (messages, received) = crossbeam_channel::unbounded();
         if self
             .events
@@ -893,26 +944,35 @@ impl Connection {
             })
             .is_err()
         {
-            return;
+            return Ended::Answered;
         }
         // The client sends nothing more; the end of its stream is its
         // withdrawal.
         let events = self.events.clone();
         let waiter = self.waiter;
-        let watching = std::thread::Builder::new()
-            .name("buildd-client-watch".into())
-            .spawn(move || {
-                let mut buffer = [0; 256];
-                while matches!(reader.read(&mut buffer), Ok(read) if read > 0) {}
-                let _ = events.send(Event::Withdraw { waiter });
-            });
+        let watching = stream.try_clone().and_then(|mut watched| {
+            std::thread::Builder::new()
+                .name("buildd-client-watch".into())
+                .spawn(move || {
+                    let mut buffer = [0; 256];
+                    while matches!(watched.read(&mut buffer), Ok(read) if read > 0) {}
+                    let _ = events.send(Event::Withdraw { waiter });
+                })
+        });
         if watching.is_err() {
             let _ = self.events.send(Event::Withdraw { waiter });
-            return;
+            return Ended::Answered;
         }
+        let mut started = false;
         for message in received {
+            if let Message::Rejected { reason } = &message
+                && !started
+            {
+                return Ended::Refused(reason.clone());
+            }
+            started |= matches!(message, Message::Started { .. });
             let last = message.is_final();
-            if write_line(&mut stream, &message).is_err() {
+            if write_line(stream, &message).is_err() {
                 let _ = self.events.send(Event::Withdraw { waiter });
                 break;
             }
@@ -920,8 +980,17 @@ impl Connection {
                 break;
             }
         }
-        let _ = stream.shutdown(std::net::Shutdown::Both);
+        Ended::Answered
     }
+}
+
+/// How a build a host was asked for ended for the client.
+enum Ended {
+    /// The client heard the build's last message.
+    Answered,
+    /// The host gave the build up before starting it, as the reason says,
+    /// and the client has not heard it: another host may build it.
+    Refused(String),
 }
 
 /// Checks a directory a request names to copy products into: an absolute
@@ -1181,6 +1250,9 @@ impl Daemon {
                             &prefix,
                             &operation,
                         ),
+                        expected_ms: self
+                            .scheduler
+                            .forecast_time(&repository, &prefix, &operation),
                     });
                     Vec::new()
                 }
@@ -1192,6 +1264,11 @@ impl Daemon {
                             &submission.operation,
                         ),
                         disk_growth: self.scheduler.forecast_growth(
+                            &submission.source.repository,
+                            &submission.source.prefix,
+                            &submission.operation,
+                        ),
+                        expected_ms: self.scheduler.forecast_time(
                             &submission.source.repository,
                             &submission.source.prefix,
                             &submission.operation,

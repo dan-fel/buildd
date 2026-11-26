@@ -79,8 +79,11 @@ buildd run --host pc --urgent --keep-target release -- ./release.sh
 
 buildd transfers the snapshot with Git over SSH and streams results back.
 Each host keeps its own slots and budgets. Without a host or OS constraint,
-buildd chooses among enabled hosts using load and cache reuse. Use
-`buildd hosts disable local` to send new builds elsewhere.
+buildd sends a build to an enabled host that can start it now, the one whose
+own history says it builds that selection soonest, then by load and cache
+reuse. A host that gives a build up before starting it, such as one short of
+disk, passes it to the next. Use `buildd hosts disable local` to send new
+builds elsewhere.
 
 `--exclusive` waits for existing builds, then runs alone among all work
 managed by that host's daemon. `--urgent` does not wait: it goes ahead of
@@ -93,17 +96,16 @@ Cargo it starts gets a fresh target that goes with the run, or with
 `--keep-target NAME` a checkout and target its slot keeps between runs into
 `NAME`, so a release script compiles only what changed since its last run;
 other trees built in the slot never touch them. Such a run returns to the
-slot that keeps its target and waits for it while it is busy; the kept
-target counts toward the slot's disk and is evicted whole when it is the
-least recently used.
+slot that keeps its target and waits for it while it is busy. Kept targets
+come on top of `disk_gib`: eviction gives one up whole, and only to keep the
+volume's free-disk floor, after everything else.
 
 A `[[prewarm]]` entry in `config.toml` builds each new commit of a branch as
 optional work, which runs only while the host has no other work: any build
 someone asks for stops it, and it continues from what it compiled once the
 host is idle again. A run into a kept target there keeps that target at the
 branch's latest commit, so a release of that commit finds nothing left to
-compile. Kept targets come on top of `disk_gib`: eviction gives one up only
-to keep the volume's free-disk floor, after everything else:
+compile:
 
 ```toml
 [[prewarm]]

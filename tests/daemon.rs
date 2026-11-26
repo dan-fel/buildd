@@ -1166,6 +1166,42 @@ fn automatic_routing_honors_same_os_hosts_and_persistent_policy() {
 }
 
 #[test]
+fn a_build_a_host_gives_up_before_starting_goes_to_the_next_host() {
+    // The remote's larger memory budget ranks it first; its upload fails.
+    let hosts = RemoteHost::with_remote(
+        std::env::consts::OS,
+        Daemon::configured("slots = 1\njobs = 4\nmin_free_gib = 0\nmemory_gib = 100000\n"),
+    );
+    std::fs::write(
+        hosts._commands.0.join("ssh"),
+        "#!/bin/sh\nfor last; do :; done\ncase \"$last\" in\n\
+         git-receive-pack*) echo 'no upload here' >&2; exit 1 ;;\n\
+         *) exec sh -c \"$last\" ;;\nesac\n",
+    )
+    .unwrap();
+    let repository = crate_repository(None);
+    let messages = hosts.local.submit(run_request(
+        &repository.0,
+        &["sh", "-c", "printf 'built\\n'"],
+    ));
+    assert!(outcome(&messages).success(), "{messages:?}");
+    assert!(
+        messages.iter().any(|message| matches!(
+            message,
+            Message::Stderr { line } if line.starts_with("buildd: far gave the build up before starting it")
+        )),
+        "{messages:?}"
+    );
+    assert!(
+        messages.iter().any(
+            |message| matches!(message, Message::Started { slot, .. } if !slot.starts_with("far:"))
+        ),
+        "{messages:?}"
+    );
+    assert_eq!(hosts.remote.activity().totals.builds, 0);
+}
+
+#[test]
 fn withdrawing_during_upload_stops_git_and_its_ssh_child() {
     use std::io::{Read as _, Write as _};
     use std::os::fd::AsRawFd as _;
