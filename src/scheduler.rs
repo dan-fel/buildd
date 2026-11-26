@@ -2233,8 +2233,10 @@ impl<D: Distance> Scheduler<D> {
                 None if slot.chore.is_some() => None,
                 None => Some(0),
             };
+            // What other selections used says nothing about what this one
+            // compiles: without its own history, its cost is unknown.
             let compile_ms = distance
-                .filter(|_| compilation.command.uses_cargo())
+                .filter(|_| known && compilation.command.uses_cargo())
                 .and_then(|distance| {
                     self.compile_cost
                         .get(repository)?
@@ -2398,7 +2400,7 @@ impl<D: Distance> Scheduler<D> {
                 repository,
                 &submission.revision,
                 submission.optional,
-                &needed,
+                known.then_some(&needed),
                 work,
                 &claimed,
             ) {
@@ -2532,9 +2534,13 @@ impl<D: Distance> Scheduler<D> {
             let warm = plan.exact_history
                 && plan.missing_units == 0
                 && self.slots[*index].revision.is_some();
-            let (needed, _) = needed(&self.slots, &repository, &compilation);
-            let needed = needed.into_iter().map(str::to_owned).collect();
-            return match self.hold(&repository, &revision, optional, &needed, work, claimed) {
+            let (needed, known) = needed(&self.slots, &repository, &compilation);
+            let needed = needed
+                .into_iter()
+                .map(str::to_owned)
+                .collect::<HashSet<_>>();
+            let needed = known.then_some(&needed);
+            return match self.hold(&repository, &revision, optional, needed, work, claimed) {
                 Some((hold, slot)) => Placement::Hold { hold, slot },
                 None => Placement::Start { slot: *index, warm },
             };
@@ -2595,13 +2601,16 @@ impl<D: Distance> Scheduler<D> {
     /// for which: the busy slot's build, and the builds already held for it
     /// (`claimed`), are expected to end and the job to build there sooner
     /// than the idle slot would compile its share cold. Without estimates it
-    /// never waits.
+    /// never waits, and neither does a compilation whose `needed` units are
+    /// unknown because it never ran here: what every selection of its
+    /// command used counts thousands of units it does not compile, and
+    /// favours the slot holding most of them however long it stays busy.
     fn hold(
         &mut self,
         repository: &Path,
         revision: &Revision,
         optional: bool,
-        needed: &HashSet<String>,
+        needed: Option<&HashSet<String>>,
         work: u64,
         claimed: &HashMap<usize, u64>,
     ) -> Option<(Hold, usize)> {
@@ -2610,6 +2619,7 @@ impl<D: Distance> Scheduler<D> {
         if optional || work == u64::MAX {
             return None;
         }
+        let needed = needed?;
         let cost = self.compile_cost.get(repository)?;
         let cold_ms = cost.ms(work)?;
         let mut best: Option<(Hold, usize)> = None;
@@ -4575,6 +4585,25 @@ mod tests {
         }
 
         #[test]
+        fn a_selection_without_history_of_its_own_has_no_compile_estimate() {
+            let mut scheduler = checked_and_tested();
+            measure_all(&mut scheduler, 1);
+            let cost = scheduler
+                .compile_cost
+                .entry("/repo/.git".into())
+                .or_default();
+            cost.add(10, 10_000);
+            cost.add(20, 20_000);
+            let mut other = check();
+            other.args = vec!["-p".into(), "other".into()];
+            let plan = forecast(&mut scheduler, "c1", other);
+            assert!(plan.slots.iter().all(|slot| !slot.exact_history));
+            assert!(plan.slots.iter().all(|slot| slot.compile_ms.is_none()));
+            let plan = forecast(&mut scheduler, "c1", check());
+            assert!(plan.slots.iter().any(|slot| slot.compile_ms.is_some()));
+        }
+
+        #[test]
         fn shared_work_needs_no_more_memory_but_unknown_new_work_waits() {
             let mut scheduler = scheduler(2);
             submit(&mut scheduler, 1, "/a", "a1");
@@ -4757,6 +4786,43 @@ mod tests {
         flat.add(10, 30_000);
         flat.add(100, 20_000);
         assert_eq!(flat.ms(1_000), flat.ms(0));
+    }
+
+    #[test]
+    fn a_selection_that_never_ran_here_starts_in_an_idle_slot_instead_of_waiting() {
+        let mut scheduler = checked_and_tested();
+        measure_all(&mut scheduler, 1);
+        scheduler.slots[1].compilations[0].build_ms = Some(5000);
+        let running = submit_operation(&mut scheduler, 3, "/b", "b2", Command::Test, &[]);
+        let [(_, 1, _)] = starts(&running)[..] else {
+            panic!("{running:?}");
+        };
+        // The costs that make the tested selection wait for slot 1.
+        let cost = scheduler
+            .compile_cost
+            .entry("/repo/.git".into())
+            .or_default();
+        cost.add(10, 10_000);
+        cost.add(20, 20_000);
+        // Another package selection of the same command never ran: only
+        // the units of slot 1's selection speak of it, and they are not its.
+        // The host sizes unfamiliar builds, so memory does not hold it.
+        scheduler.unmeasured_memory = Some(1);
+        let other = submit_operation(
+            &mut scheduler,
+            4,
+            "/c",
+            "c1",
+            Command::Test,
+            &["-p", "other"],
+        );
+        assert!(matches!(starts(&other)[..], [(_, 0, _)]), "{other:?}");
+        assert!(
+            !reports(&other)
+                .iter()
+                .any(|report| matches!(report, EventKind::Held { .. })),
+            "{other:?}"
+        );
     }
 
     #[test]
