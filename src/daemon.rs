@@ -28,8 +28,8 @@ use crate::passed::{self, PassedBinary};
 use crate::products::{self, Product};
 use crate::protocol::{
     Activity, Answer, BuildReport, BuildRequest, Capacity, EventKind, Failures, Forecast, Message,
-    Mirror, Outcome, Plan, RemoteActivity, Request, RevisionRequest, Status, TestMemory, Usage,
-    Waits,
+    Mirror, Outcome, Plan, RemoteActivity, Request, RevisionRequest, SkippedHost, Status,
+    TestMemory, Usage, Waits,
 };
 use crate::remote;
 use crate::run::{self, RunDirectory};
@@ -743,7 +743,7 @@ impl Connection {
             Ended::Refused(reason) => {
                 let _ = write_line(&mut stream, &Message::Rejected { reason });
             }
-            Ended::Withdrawn => {}
+            Ended::Withdrawn { .. } => {}
         }
         let _ = stream.shutdown(std::net::Shutdown::Both);
     }
@@ -758,7 +758,7 @@ impl Connection {
         remote: &Remote,
         source: &Source,
         revision: &snapshot::Revision,
-    ) -> Ended {
+    ) -> (Ended, u64) {
         let label = request.label.clone().or_else(|| {
             source
                 .worktree
@@ -785,11 +785,14 @@ impl Connection {
             remote.ssh
         );
         let _ = write_line(stream, &Message::Stderr { line: pushing });
+        let transfer_start = Instant::now();
+        let mut transfer_ms = None;
+        let mut last_wait = Some("transfer".to_owned());
         let (mut writer, watched) = match (stream.try_clone(), stream.try_clone()) {
             (Ok(writer), Ok(watched)) => (writer, watched),
             (Err(error), _) | (_, Err(error)) => {
                 log!("could not write to a client: {error}");
-                return Ended::Withdrawn;
+                return (Ended::Withdrawn { last_wait }, 0);
             }
         };
         let mut started = false;
@@ -816,31 +819,50 @@ impl Connection {
                         }
                     });
             },
-            |message| match message {
-                Message::Rejected { reason } if !started => {
-                    refused = Some(reason.clone());
-                    false
+            |message| {
+                if transfer_ms.is_none() {
+                    transfer_ms = Some(
+                        u64::try_from(transfer_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    );
                 }
-                message if message.is_final() => {
-                    last = Some(message.clone());
-                    false
-                }
-                message => {
-                    started |= matches!(message, Message::Started { .. });
-                    write_line(&mut writer, message).is_ok()
+                match message {
+                    Message::Rejected { reason } if !started => {
+                        refused = Some(reason.clone());
+                        false
+                    }
+                    message if message.is_final() => {
+                        last = Some(message.clone());
+                        false
+                    }
+                    message => {
+                        match message {
+                            Message::Queued { .. } => last_wait = Some("queued".to_owned()),
+                            Message::Waiting { wait } => {
+                                last_wait = Some(wait.label().to_owned());
+                            }
+                            Message::Started { .. } => {
+                                started = true;
+                                last_wait = Some("building".to_owned());
+                            }
+                            _ => {}
+                        }
+                        write_line(&mut writer, message).is_ok()
+                    }
                 }
             },
         );
-        match (built, refused, last) {
+        let push_ms = transfer_ms.unwrap_or(0);
+        let ended = match (built, refused, last) {
             (Ok(()), Some(reason), _) => Ended::Refused(reason),
             (Ok(()), None, Some(last)) => Ended::Last(last),
-            (Ok(()), None, None) => Ended::Withdrawn,
+            (Ok(()), None, None) => Ended::Withdrawn { last_wait },
             // Withdrawal stops the transfer or the SSH session, which fails
             // it; the host gave nothing up.
-            (Err(_), ..) if remote::withdrawn(stream) => Ended::Withdrawn,
+            (Err(_), ..) if remote::withdrawn(stream) => Ended::Withdrawn { last_wait },
             (Err(reason), ..) if !started => Ended::Refused(reason),
             (Err(reason), ..) => Ended::Last(Message::Rejected { reason }),
-        }
+        };
+        (ended, push_ms)
     }
 
     fn build(self, mut stream: UnixStream, reader: BufReader<UnixStream>, request: BuildRequest) {
@@ -859,11 +881,17 @@ impl Connection {
             .lock()
             .expect("router cannot panic")
             .hosts(&self.remotes);
+        let placement_mode = placement_label(&request);
         // Every way the request ends from here on is recorded once, by the
         // daemon its client asked, whichever host built it.
         // It is recorded before the client hears the last message, so the
         // event file holds it once the client has its answer.
-        let answered = |host: Option<String>, answer: Answer, refusals: &[(String, String)]| {
+        let answered = |host: Option<String>,
+                        answer: Answer,
+                        refusals: &[(String, String)],
+                        probe_ms: u64,
+                        push_ms: u64,
+                        skipped: &[SkippedHost]| {
             let who = request.label.clone().unwrap_or_else(|| {
                 source.worktree.file_name().map_or_else(
                     || source.worktree.display().to_string(),
@@ -880,6 +908,10 @@ impl Connection {
                 waited_ms: u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX),
                 answer,
                 passed_on: refusals.iter().map(|(host, _)| host.clone()).collect(),
+                placement: Some(placement_mode.clone()),
+                probe_ms,
+                push_ms,
+                skipped: skipped.to_vec(),
             };
             if self.events.send(Event::Report { kind, recorded }).is_ok() {
                 let _ = stored.recv();
@@ -888,15 +920,33 @@ impl Connection {
         let finish = |stream: &mut UnixStream,
                       host: Option<String>,
                       last: Message,
-                      refusals: &[(String, String)]| {
-            answered(host, Answer::of(&last), refusals);
+                      refusals: &[(String, String)],
+                      probe_ms: u64,
+                      push_ms: u64,
+                      skipped: &[SkippedHost]| {
+            answered(
+                host,
+                Answer::of(&last),
+                refusals,
+                probe_ms,
+                push_ms,
+                skipped,
+            );
             let _ = write_line(stream, &last);
         };
         if let Some(name) = &request.host
             && !hosts.iter().any(|host| host.name == *name)
         {
             let reason = format!("unknown build host {name}");
-            finish(&mut stream, None, Message::Rejected { reason }, &[]);
+            finish(
+                &mut stream,
+                None,
+                Message::Rejected { reason },
+                &[],
+                0,
+                0,
+                &[],
+            );
             return;
         }
         if !hosts.iter().any(|host| request.accepts_host(host)) {
@@ -914,13 +964,25 @@ impl Connection {
                     .join("; ")
             };
             let reason = format!("no build host accepts this request: {excluded}");
-            finish(&mut stream, None, Message::Rejected { reason }, &[]);
+            finish(
+                &mut stream,
+                None,
+                Message::Rejected { reason },
+                &[],
+                0,
+                0,
+                &[],
+            );
             return;
         }
         let project = slot::project_name(&source.repository);
         // Hosts that gave the build up before starting it, and why.
         let mut refusals = Vec::<(String, String)>::new();
+        let mut skipped = Vec::<SkippedHost>::new();
+        let mut probe_ms = 0_u64;
+        let mut push_ms = 0_u64;
         loop {
+            let probe_start = Instant::now();
             let observations = std::thread::scope(|scope| {
                 let asked = hosts
                     .iter()
@@ -960,12 +1022,32 @@ impl Connection {
                     .map(|asked| asked.join().expect("host probe cannot panic"))
                     .collect::<Vec<_>>()
             });
-            let placement = match self.router.lock().expect("router cannot panic").place(
-                &source,
-                &revision,
-                &request,
-                &observations,
-            ) {
+            probe_ms = probe_ms.saturating_add(
+                u64::try_from(probe_start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            );
+            let placement = {
+                let mut router = self.router.lock().expect("router cannot panic");
+                let peak = observations
+                    .iter()
+                    .filter_map(|(_, result)| result.as_ref().ok()?.peak_memory)
+                    .max();
+                for (host, result) in &observations {
+                    let reason = match result {
+                        Err(reason) => Some(reason.clone()),
+                        Ok(capacity) => router.exclusion(host, &request, Some(capacity), peak),
+                    };
+                    if let Some(reason) = reason
+                        && !skipped.iter().any(|entry| entry.host == host.name)
+                    {
+                        skipped.push(SkippedHost {
+                            host: host.name.clone(),
+                            reason,
+                        });
+                    }
+                }
+                router.place(&source, &revision, &request, &observations)
+            };
+            let placement = match placement {
                 Ok(placement) => placement,
                 Err(reason) => {
                     let refused = refusals
@@ -973,7 +1055,15 @@ impl Connection {
                         .map(|(host, reason)| format!("; {host} refused it: {reason}"))
                         .collect::<String>();
                     let reason = format!("{reason}{refused}");
-                    finish(&mut stream, None, Message::Rejected { reason }, &refusals);
+                    finish(
+                        &mut stream,
+                        None,
+                        Message::Rejected { reason },
+                        &refusals,
+                        probe_ms,
+                        push_ms,
+                        &skipped,
+                    );
                     break;
                 }
             };
@@ -982,7 +1072,15 @@ impl Connection {
                     && let Err(reason) = copy_destination_here(directory, &self.home)
                 {
                     let host = Some(placement.host.clone());
-                    finish(&mut stream, host, Message::Rejected { reason }, &refusals);
+                    finish(
+                        &mut stream,
+                        host,
+                        Message::Rejected { reason },
+                        &refusals,
+                        probe_ms,
+                        push_ms,
+                        &skipped,
+                    );
                     break;
                 }
                 self.submit(
@@ -1006,15 +1104,33 @@ impl Connection {
                     .iter()
                     .find(|remote| remote.name == placement.host)
                     .expect("placed on configured host");
-                self.build_remotely(&mut stream, &request, remote, &source, &revision)
+                let (ended, transferred) =
+                    self.build_remotely(&mut stream, &request, remote, &source, &revision);
+                push_ms = push_ms.saturating_add(transferred);
+                ended
             };
             let reason = match ended {
                 Ended::Last(last) => {
-                    finish(&mut stream, Some(placement.host.clone()), last, &refusals);
+                    finish(
+                        &mut stream,
+                        Some(placement.host.clone()),
+                        last,
+                        &refusals,
+                        probe_ms,
+                        push_ms,
+                        &skipped,
+                    );
                     break;
                 }
-                Ended::Withdrawn => {
-                    answered(Some(placement.host.clone()), Answer::Withdrawn, &refusals);
+                Ended::Withdrawn { last_wait } => {
+                    answered(
+                        Some(placement.host.clone()),
+                        Answer::Withdrawn { last_wait },
+                        &refusals,
+                        probe_ms,
+                        push_ms,
+                        &skipped,
+                    );
                     break;
                 }
                 Ended::Refused(reason) => reason,
@@ -1033,7 +1149,15 @@ impl Connection {
                         .collect::<Vec<_>>()
                         .join("; "),
                 };
-                finish(&mut stream, None, Message::Rejected { reason }, &refusals);
+                finish(
+                    &mut stream,
+                    None,
+                    Message::Rejected { reason },
+                    &refusals,
+                    probe_ms,
+                    push_ms,
+                    &skipped,
+                );
                 break;
             }
             let (host, reason) = refusals.last().expect("pushed above");
@@ -1057,7 +1181,7 @@ impl Connection {
             })
             .is_err()
         {
-            return Ended::Withdrawn;
+            return Ended::Withdrawn { last_wait: None };
         }
         // The client sends nothing more; the end of its stream is its
         // withdrawal.
@@ -1074,9 +1198,10 @@ impl Connection {
         });
         if watching.is_err() {
             let _ = self.events.send(Event::Withdraw { waiter });
-            return Ended::Withdrawn;
+            return Ended::Withdrawn { last_wait: None };
         }
         let mut started = false;
+        let mut last_wait = None;
         for message in received {
             if let Message::Rejected { reason } = &message
                 && !started
@@ -1086,14 +1211,36 @@ impl Connection {
             if message.is_final() {
                 return Ended::Last(message);
             }
-            started |= matches!(message, Message::Started { .. });
+            match &message {
+                Message::Queued { .. } => last_wait = Some("queued".to_owned()),
+                Message::Waiting { wait } => last_wait = Some(wait.label().to_owned()),
+                Message::Started { .. } => {
+                    started = true;
+                    last_wait = Some("building".to_owned());
+                }
+                _ => {}
+            }
             if write_line(stream, &message).is_err() {
                 let _ = self.events.send(Event::Withdraw { waiter });
                 break;
             }
         }
-        Ended::Withdrawn
+        Ended::Withdrawn { last_wait }
     }
+}
+
+fn placement_label(request: &BuildRequest) -> String {
+    let mut label = if let Some(host) = &request.host {
+        format!("host:{host}")
+    } else if let Some(os) = &request.os {
+        format!("os:{os}")
+    } else {
+        "auto".to_owned()
+    };
+    if request.exclusive {
+        label.push_str("+exclusive");
+    }
+    label
 }
 
 /// How a build a host was asked for ended for the client.
@@ -1101,7 +1248,7 @@ enum Ended {
     /// The build's last message, which the client has not heard yet.
     Last(Message),
     /// The client went away before the last message.
-    Withdrawn,
+    Withdrawn { last_wait: Option<String> },
     /// The host gave the build up before starting it, as the reason says,
     /// and the client has not heard it: another host may build it.
     Refused(String),

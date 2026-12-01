@@ -650,6 +650,24 @@ fn render_waits(waits: &Waits, hours: u64) -> String {
         share(all.waited_ms.saturating_sub(built + unbuilt)),
         share(unbuilt),
     );
+    if !waits.wait_time.is_empty() {
+        let parts = waits
+            .wait_time
+            .parts()
+            .into_iter()
+            .map(|(name, ms)| format!("{name} {}", duration(ms)))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let _ = writeln!(out, "queued by reason: {parts}");
+    }
+    if waits.probe_ms > 0 || waits.push_ms > 0 {
+        let _ = writeln!(
+            out,
+            "placing and transfer: probing {} · pushing {}",
+            duration(waits.probe_ms),
+            duration(waits.push_ms),
+        );
+    }
     let _ = writeln!(
         out,
         "without a result: {} rejected ({}), {} given up by their client ({}); \
@@ -660,18 +678,77 @@ fn render_waits(waits: &Waits, hours: u64) -> String {
         duration(waits.withdrawn_ms),
         waits.passed_on,
     );
-    for (title, groups) in [("by command", &waits.commands), ("by host", &waits.hosts)] {
+    for (title, groups, details) in [
+        ("by command", &waits.commands, false),
+        ("by host", &waits.hosts, true),
+    ] {
         let _ = writeln!(out, "\n{title}");
         for group in groups {
+            let mut extra = String::new();
+            if details && group.waited_ms > 0 {
+                if group.queued_ms > 0 {
+                    #[expect(clippy::cast_precision_loss, reason = "durations far below 2^52 ms")]
+                    let queued_pct = group.queued_ms as f64 * 100.0 / group.waited_ms as f64;
+                    let _ = write!(extra, "  queued {queued_pct:>3.0}%");
+                }
+                if group.withdrawn > 0 {
+                    let _ = write!(extra, "  {} withdrawn", group.withdrawn);
+                }
+                if group.rejected > 0 {
+                    let _ = write!(extra, "  {} rejected", group.rejected);
+                }
+            }
             let _ = writeln!(
                 out,
-                "  {:<12} {:>5}  waited {:>9}  median {:>8}  p90 {:>8}  p99 {:>8}",
+                "  {:<12} {:>5}  waited {:>9}  median {:>8}  p90 {:>8}  p99 {:>8}{extra}",
                 group.name,
                 group.requests,
                 duration(group.waited_ms),
                 duration(group.median_ms),
                 duration(group.p90_ms),
                 duration(group.p99_ms),
+            );
+        }
+    }
+    if !waits.rejections.is_empty() {
+        let _ = writeln!(out, "\nrejections");
+        for item in &waits.rejections {
+            let _ = writeln!(
+                out,
+                "  {:>4}  waited {:>9}  {}",
+                item.count,
+                duration(item.waited_ms),
+                item.cause
+            );
+        }
+    }
+    if !waits.skipped_hosts.is_empty() {
+        let _ = writeln!(out, "\nskipped hosts during placement");
+        for item in &waits.skipped_hosts {
+            let _ = writeln!(out, "  {:>4}  {}", item.count, item.cause);
+        }
+    }
+    if !waits.pass_ons.is_empty() {
+        let _ = writeln!(out, "\npassed on");
+        for item in &waits.pass_ons {
+            let _ = writeln!(
+                out,
+                "  {:>4}  waited {:>9}  {}",
+                item.count,
+                duration(item.waited_ms),
+                item.cause
+            );
+        }
+    }
+    if !waits.withdrawals.is_empty() {
+        let _ = writeln!(out, "\nwithdrawals");
+        for item in &waits.withdrawals {
+            let _ = writeln!(
+                out,
+                "  {:>4}  waited {:>9}  {}",
+                item.count,
+                duration(item.waited_ms),
+                item.cause
             );
         }
     }
@@ -1071,6 +1148,7 @@ mod tests {
             median_ms,
             p90_ms,
             p99_ms,
+            ..WaitGroup::default()
         };
         let waits = Waits {
             since_ms: 0,
@@ -1085,6 +1163,7 @@ mod tests {
             passed_on: 2,
             commands: vec![group("nextest", 3, 6_000_000, 90_000, 600_000, 2_000_000)],
             hosts: vec![group("far", 4, 7_200_000, 60_000, 600_000, 2_000_000)],
+            ..Waits::default()
         };
         let text = render_waits(&waits, 24);
         println!("{text}");

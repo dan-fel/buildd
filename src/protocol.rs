@@ -110,6 +110,15 @@ pub struct Waits {
     pub queued_ms: u64,
     pub compiling_ms: u64,
     pub testing_ms: u64,
+    /// How queued time split across wait reasons, when reported by the
+    /// building daemon.
+    #[serde(default, skip_serializing_if = "QueueWait::is_empty")]
+    pub wait_time: QueueWait,
+    /// Of placing and transfer, time spent probing hosts and pushing trees.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub probe_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub push_ms: u64,
     /// Requests answered without a build, and their clients' wait for that.
     pub rejected: u64,
     pub rejected_ms: u64,
@@ -122,6 +131,21 @@ pub struct Waits {
     pub commands: Vec<WaitGroup>,
     /// By the host that built them, most waited first.
     pub hosts: Vec<WaitGroup>,
+    /// Normalized rejection causes, most waited first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejections: Vec<CauseGroup>,
+    /// Eligible hosts skipped during placement (probe timeouts, exclusions),
+    /// most frequent first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_hosts: Vec<CauseGroup>,
+    /// Routes taken when a host gave a build up (`from -> to`), most waited
+    /// first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pass_ons: Vec<CauseGroup>,
+    /// Client withdrawals grouped by host and last known phase, most waited
+    /// first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withdrawals: Vec<CauseGroup>,
 }
 
 /// Requests and how long they waited for their results.
@@ -133,6 +157,32 @@ pub struct WaitGroup {
     pub median_ms: u64,
     pub p90_ms: u64,
     pub p99_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub queued_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub compiling_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub testing_ms: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rejected: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub withdrawn: u64,
+}
+
+/// A grouped failure, skip, pass-on or withdrawal cause in [`Waits`].
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CauseGroup {
+    pub cause: String,
+    pub count: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub waited_ms: u64,
+}
+
+/// An eligible host excluded or unreachable during placement of a request.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SkippedHost {
+    pub host: String,
+    pub reason: String,
 }
 
 /// The builds that failed since `since_ms`, summed up to find what keeps
@@ -810,6 +860,22 @@ impl Wait {
         }
     }
 
+    /// Short name for this wait reason, for diagnostics and summaries.
+    #[must_use]
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Slot => "slot",
+            Self::Memory { .. } => "memory",
+            Self::Disk { .. } => "disk",
+            Self::Warm { .. } => "warm hold",
+            Self::Exclusive => "exclusive",
+            Self::Urgent => "urgent",
+            Self::Kept { .. } => "kept target",
+            Self::Queue => "behind queue",
+            Self::Idle => "idle",
+        }
+    }
+
     /// Whether `other` is the same reason, whatever its current numbers:
     /// a client hears again only when the reason changes.
     #[must_use]
@@ -1187,6 +1253,18 @@ pub enum EventKind {
         answer: Answer,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         passed_on: Vec<String>,
+        /// How the request constrained placement (`auto`, `os:...`, `host:...`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        placement: Option<String>,
+        /// Time spent probing host capacities before placement.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        probe_ms: u64,
+        /// Time spent transferring the tree and starting remote execution.
+        #[serde(default, skip_serializing_if = "is_zero")]
+        push_ms: u64,
+        /// Eligible hosts that failed probes or were excluded during placement.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        skipped: Vec<SkippedHost>,
     },
     /// Idle `slots` gave up what builds used longest ago to cover
     /// `shortage`: `caches` incremental caches, `units` compiled units and
@@ -1220,7 +1298,11 @@ pub enum Answer {
     /// It was answered without a build, as `reason` says.
     Rejected { reason: String },
     /// Its client went away before the last message.
-    Withdrawn,
+    Withdrawn {
+        /// What the build was waiting on (or `"building"`) when its client left.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_wait: Option<String>,
+    },
 }
 
 /// How far build disk is from its limits, in bytes: the slots' targets
