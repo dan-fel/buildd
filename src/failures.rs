@@ -168,6 +168,8 @@ mod tests {
                 test_ms: None,
                 skipped: 0,
                 queued_ms: 0,
+                wait_time: crate::protocol::QueueWait::default(),
+                reservation: None,
                 compiled: 0,
                 fresh: 0,
                 usage: None,

@@ -831,6 +831,7 @@ fn describe(kind: &EventKind) -> Option<(String, Style)> {
         EventKind::Dropped {
             operation,
             revision,
+            ..
         } => {
             let operation = operation_summary(operation);
             (
@@ -1085,6 +1086,7 @@ mod tests {
                 memory_in_use: 14 << 30,
                 unmeasured_memory: None,
                 draining: false,
+                version: None,
                 slots: vec![
                     SlotStatus {
                         name: "app-c716/0".into(),
@@ -1201,6 +1203,8 @@ mod tests {
                         test_ms: None,
                         skipped: 0,
                         queued_ms: 0,
+                        wait_time: buildd::protocol::QueueWait::default(),
+                        reservation: None,
                         compiled: 2,
                         fresh: 233,
                         usage: Some(Box::new(Usage {

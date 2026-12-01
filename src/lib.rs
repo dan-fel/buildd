@@ -42,3 +42,11 @@ pub mod snapshot;
 pub mod socket;
 mod spawn;
 mod waits;
+
+/// The build identity embedded at compile time (the git commit, else package
+/// version), reported in [`protocol::Status`] so version drift across hosts
+/// stays visible.
+#[must_use]
+pub fn version() -> &'static str {
+    option_env!("BUILDD_BUILD_ID").unwrap_or(env!("CARGO_PKG_VERSION"))
+}

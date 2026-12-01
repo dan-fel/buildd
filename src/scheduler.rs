@@ -83,8 +83,8 @@ use crate::cargo::{Compilation, Operation};
 use crate::passed::PassedBinary;
 use crate::protocol::{
     BuildReport, Capacity, Chore, DiskWait, EventKind, Forecast, Growth, Headroom, Hold, LastBuild,
-    Message, Outcome, Phase, QueuedBuild, RunningBuild, Shortage, SlotPlan, SlotStatus, Usage,
-    Wait,
+    Message, Outcome, Phase, QueueWait, QueuedBuild, Reservation, RunningBuild, Shortage, SlotPlan,
+    SlotStatus, Usage, Wait,
 };
 use crate::slot::{
     CompilationRun, DiskUse, Evictable, Inventory, Kind, LastUse, SlotRecord, kept_unit, slot_name,
@@ -277,6 +277,10 @@ struct Job {
     /// Why it waits, while it is queued: what its clients last heard, with
     /// the latest numbers.
     wait: Option<Wait>,
+    /// When the current `wait` began, for per-reason queue accounting.
+    wait_since: Option<Instant>,
+    /// Cumulative milliseconds spent queued under each wait reason.
+    wait_time: QueueWait,
     /// Test binaries it did not run: unchanged since they passed.
     skipped: u64,
 }
@@ -299,6 +303,8 @@ enum State {
         memory: Option<u64>,
         /// Free disk reserved for its output: what it was expected to add.
         disk: u64,
+        /// What admission reserved and expected when the build started.
+        reservation: Reservation,
     },
 }
 
@@ -633,6 +639,13 @@ impl Job {
             && self.urgent == submission.urgent
     }
 
+    fn account_wait(&mut self, now: Instant) {
+        if let (Some(wait), Some(since)) = (&self.wait, self.wait_since.take()) {
+            self.wait_time
+                .add(wait, millis(now.saturating_duration_since(since)));
+        }
+    }
+
     fn queued(&self) -> bool {
         matches!(self.state, State::Queued)
     }
@@ -877,6 +890,8 @@ impl<D: Distance> Scheduler<D> {
                     fresh: 0,
                     units: HashMap::new(),
                     wait: None,
+                    wait_since: None,
+                    wait_time: QueueWait::default(),
                     skipped: 0,
                 },
             );
@@ -950,10 +965,12 @@ impl<D: Distance> Scheduler<D> {
         }
         let mut effects = match &mut job.state {
             State::Queued => {
-                let job = self.jobs.remove(&id).expect("found above");
+                let mut job = self.jobs.remove(&id).expect("found above");
+                job.account_wait(Instant::now());
                 vec![Effect::Report(EventKind::Dropped {
                     operation: job.operation,
                     revision: job.revision,
+                    wait_time: job.wait_time,
                 })]
             }
             State::Running {
@@ -1110,6 +1127,7 @@ impl<D: Distance> Scheduler<D> {
             testing_at,
             cancelled,
             preempted,
+            reservation,
             ..
         } = job.state
         else {
@@ -1185,6 +1203,7 @@ impl<D: Distance> Scheduler<D> {
             job.fresh = 0;
             job.skipped = 0;
             job.wait = None;
+            job.wait_since = None;
             self.jobs.insert(id, job);
             effects.extend(self.start_ready());
             return effects;
@@ -1205,6 +1224,8 @@ impl<D: Distance> Scheduler<D> {
                 .max()
                 // A cancelled build has no waiters left.
                 .unwrap_or(0),
+            wait_time: job.wait_time,
+            reservation: Some(reservation),
             compiled: job.compiled,
             fresh: job.fresh,
             usage: usage.map(Box::new),
@@ -1224,6 +1245,7 @@ impl<D: Distance> Scheduler<D> {
                     queued_ms: millis(started.saturating_duration_since(waiter.since)),
                     build_ms,
                     test_ms,
+                    wait_time: job.wait_time,
                 },
             });
         }
@@ -1829,6 +1851,14 @@ impl<D: Distance> Scheduler<D> {
             let slot = chosen.unwrap_or_else(|| self.create_slot(id));
             in_use += reserved;
             self.clock += 1;
+            let expected_ms = self.estimate(&self.jobs[&id]);
+            let reservation = Reservation {
+                memory: reserved,
+                memory_measured: memory.is_some(),
+                disk: growth.bytes,
+                disk_measured: growth.measured,
+                expected_ms,
+            };
             let job = &self.jobs[&id];
             // A command of the client's own compiles nothing: it is never a
             // worktree's warm or cold first build.
@@ -1851,17 +1881,20 @@ impl<D: Distance> Scheduler<D> {
                 entry.worktree = Some(job.waiters[0].worktree.clone());
             }
             entry.used = self.clock;
+            let now = Instant::now();
             let job = self.jobs.get_mut(&id).expect("chosen above");
+            job.account_wait(now);
             job.wait = None;
             job.state = State::Running {
                 slot,
-                started: Instant::now(),
+                started: now,
                 testing_at: None,
                 copying: false,
                 cancelled: false,
                 preempted: false,
                 memory,
                 disk: growth.bytes,
+                reservation,
             };
             let name = slot_name(&self.slots[slot].repository, self.slots[slot].index);
             let started = Message::Started {
@@ -1930,9 +1963,11 @@ impl<D: Distance> Scheduler<D> {
     /// Records why each queued job waits, from `waits`, which names them
     /// all, and tells the clients of those whose reason changed.
     fn tell(&mut self, mut waits: HashMap<JobId, Wait>) -> Vec<Effect> {
+        let now = Instant::now();
         let mut effects = Vec::new();
         for (id, job) in self.jobs.iter_mut().filter(|(_, job)| job.queued()) {
             let wait = waits.remove(id).expect("every queued job has a reason");
+            job.account_wait(now);
             if job
                 .wait
                 .as_ref()
@@ -1941,6 +1976,7 @@ impl<D: Distance> Scheduler<D> {
                 effects.extend(job.send_all(&Message::Waiting { wait: wait.clone() }));
             }
             job.wait = Some(wait);
+            job.wait_since = Some(now);
         }
         assert!(waits.is_empty(), "only queued jobs wait");
         effects
@@ -1964,8 +2000,9 @@ impl<D: Distance> Scheduler<D> {
 
     /// Gives up queued job `id`, which `wait` keeps from starting.
     fn refuse(&mut self, id: JobId, wait: &DiskWait) -> Vec<Effect> {
-        let job = self.jobs.remove(&id).expect("a queued job is refused");
+        let mut job = self.jobs.remove(&id).expect("a queued job is refused");
         assert!(job.queued(), "only a queued job is refused");
+        job.account_wait(Instant::now());
         let reason = format!(
             "refused: for {} s no build ran on this host and idle build artifacts could not \
              cover the disk this build needs: {wait}. Free space and retry, or adjust \
@@ -1985,6 +2022,7 @@ impl<D: Distance> Scheduler<D> {
             operation: job.operation,
             revision: job.revision,
             reason,
+            wait_time: job.wait_time,
         }));
         effects
     }
@@ -4485,6 +4523,63 @@ mod tests {
     }
 
     #[test]
+    fn finished_events_report_wait_reasons_and_admission_reservations() {
+        let mut scheduler = scheduler(2);
+        scheduler.memory = 20;
+        scheduler.build_headroom = 10;
+        let [(first, ..)] = starts(&submit(&mut scheduler, 1, "/a", "a1"))[..] else {
+            panic!("first build starts");
+        };
+        // Second build waits for memory (unmeasured takes the full 20 bytes).
+        assert!(starts(&submit(&mut scheduler, 2, "/b", "b1")).is_empty());
+        let queued_id = *scheduler.waiting.get(&WaiterId(2)).unwrap();
+        // Backdate wait_since so accounting is deterministic without sleeping.
+        scheduler.jobs.get_mut(&queued_id).unwrap().wait_since =
+            Some(Instant::now() - Duration::from_millis(250));
+        let next = scheduler.exited(first, &ok(), None, BuildReport::default());
+        let [(second, ..)] = starts(&next)[..] else {
+            panic!("second build starts once memory frees");
+        };
+        let done = scheduler.exited(second, &ok(), None, BuildReport::default());
+        let Some(EventKind::Finished {
+            wait_time,
+            reservation,
+            ..
+        }) = reports(&done)
+            .into_iter()
+            .find(|kind| matches!(kind, EventKind::Finished { .. }))
+        else {
+            panic!("expected finished event: {done:?}");
+        };
+        assert!(
+            wait_time.memory >= 200,
+            "memory wait recorded: {wait_time:?}"
+        );
+        assert_eq!(wait_time.slot, 0);
+        assert_eq!(wait_time.disk, 0);
+        assert_eq!(
+            *reservation,
+            Some(Reservation {
+                memory: 20,
+                memory_measured: false,
+                disk: 10,
+                disk_measured: false,
+                expected_ms: None,
+            })
+        );
+        let [
+            Message::Finished {
+                wait_time: msg_wait,
+                ..
+            },
+        ] = sent(&done, 2)[..]
+        else {
+            panic!("expected finished message");
+        };
+        assert_eq!(msg_wait, wait_time);
+    }
+
+    #[test]
     fn a_kept_target_is_outside_the_budget_and_goes_last_for_the_floor() {
         let unit = "debug/1111111111111111".to_owned();
         // One idle slot of 100 bytes: a 20-byte unit and an 80-byte kept
@@ -4974,6 +5069,7 @@ mod tests {
                     slots,
                     queue,
                     draining: false,
+                    version: None,
                 },
             };
             scheduler.forecast(&submission, capacity, arrived)

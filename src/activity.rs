@@ -320,6 +320,8 @@ mod tests {
                 test_ms: None,
                 skipped: 0,
                 queued_ms: 0,
+                wait_time: crate::protocol::QueueWait::default(),
+                reservation: None,
                 compiled: 3,
                 fresh: 97,
                 usage: Some(Box::new(Usage {
@@ -381,6 +383,8 @@ mod tests {
                     test_ms: None,
                     skipped: 0,
                     queued_ms,
+                    wait_time: crate::protocol::QueueWait::default(),
+                    reservation: None,
                     compiled: 0,
                     fresh: 0,
                     usage: None,
@@ -466,6 +470,7 @@ mod tests {
             slots: Vec::new(),
             queue: Vec::new(),
             draining: false,
+            version: None,
         }
     }
 }

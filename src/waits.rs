@@ -140,6 +140,7 @@ mod tests {
             queued_ms,
             build_ms,
             test_ms,
+            wait_time: crate::protocol::QueueWait::default(),
         }
     }
 

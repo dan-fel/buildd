@@ -1116,12 +1116,14 @@ impl Answer {
                 queued_ms,
                 build_ms,
                 test_ms,
+                wait_time,
                 ..
             } => Self::Finished {
                 outcome: outcome.clone(),
                 queued_ms: *queued_ms,
                 build_ms: *build_ms,
                 test_ms: *test_ms,
+                wait_time: *wait_time,
             },
             Message::Rejected { reason } => Self::Rejected {
                 reason: reason.clone(),
@@ -1530,6 +1532,7 @@ impl Daemon {
             memory_in_use,
             unmeasured_memory: self.config.unmeasured_memory,
             draining: self.draining,
+            version: Some(crate::version().to_owned()),
             slots,
             queue,
         }

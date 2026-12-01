@@ -516,6 +516,7 @@ fn render(message: &Message, command: Command) {
             queued_ms,
             build_ms,
             test_ms,
+            ..
         } => {
             let ended = match outcome {
                 Outcome::Exited { code: 0 } => "succeeded".to_owned(),
@@ -796,6 +797,7 @@ fn status(home: &Path) -> Result<ExitCode, String> {
         slots,
         queue,
         draining,
+        version,
     } = client::status(connect(home)?)?;
     let disk = free_disk.map_or_else(
         || "unknown".to_owned(),
@@ -809,8 +811,9 @@ fn status(home: &Path) -> Result<ExitCode, String> {
     } else {
         String::new()
     };
+    let version = version.map_or_else(String::new, |version| format!(" [{version}]"));
     println!(
-        "{capacity} slots, build disk: {} of {}{kept}{}, jobs: {idle_jobs} of {jobs} idle, \
+        "{capacity} slots{version}, build disk: {} of {}{kept}{}, jobs: {idle_jobs} of {jobs} idle, \
          memory reserved: {} of {}, disk: {disk} (floor {}){}",
         gib(disk_used),
         gib(disk_budget),

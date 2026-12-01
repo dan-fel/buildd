@@ -408,6 +408,8 @@ pub enum Message {
         build_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         test_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "QueueWait::is_empty")]
+        wait_time: QueueWait,
     },
     /// The request was not accepted, or was given up before it started.
     Rejected { reason: String },
@@ -525,6 +527,9 @@ pub struct Status {
     /// It takes no new builds; running and queued ones end.
     #[serde(default)]
     pub draining: bool,
+    /// The build identity of the running daemon, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
 }
 
 /// A build slot.
@@ -848,6 +853,128 @@ impl std::fmt::Display for Wait {
     }
 }
 
+/// Milliseconds a build spent queued under each [`Wait`] reason.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QueueWait {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub slot: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub memory: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub disk: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub warm: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub exclusive: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub urgent: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub kept: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub queue: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub idle: u64,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if"
+)]
+fn is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
+impl QueueWait {
+    /// Whether no queued wait time was recorded under any reason.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+
+    /// Total milliseconds recorded across all wait reasons.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.slot
+            + self.memory
+            + self.disk
+            + self.warm
+            + self.exclusive
+            + self.urgent
+            + self.kept
+            + self.queue
+            + self.idle
+    }
+
+    /// Attributes `ms` to the bucket matching `wait`.
+    pub fn add(&mut self, wait: &Wait, ms: u64) {
+        if ms == 0 {
+            return;
+        }
+        let field = match wait {
+            Wait::Slot => &mut self.slot,
+            Wait::Memory { .. } => &mut self.memory,
+            Wait::Disk { .. } => &mut self.disk,
+            Wait::Warm { .. } => &mut self.warm,
+            Wait::Exclusive => &mut self.exclusive,
+            Wait::Urgent => &mut self.urgent,
+            Wait::Kept { .. } => &mut self.kept,
+            Wait::Queue => &mut self.queue,
+            Wait::Idle => &mut self.idle,
+        };
+        *field = field.saturating_add(ms);
+    }
+
+    /// Adds every bucket of `other` into `self`.
+    pub fn merge(&mut self, other: Self) {
+        self.slot = self.slot.saturating_add(other.slot);
+        self.memory = self.memory.saturating_add(other.memory);
+        self.disk = self.disk.saturating_add(other.disk);
+        self.warm = self.warm.saturating_add(other.warm);
+        self.exclusive = self.exclusive.saturating_add(other.exclusive);
+        self.urgent = self.urgent.saturating_add(other.urgent);
+        self.kept = self.kept.saturating_add(other.kept);
+        self.queue = self.queue.saturating_add(other.queue);
+        self.idle = self.idle.saturating_add(other.idle);
+    }
+
+    /// Named non-zero buckets, largest first, for summaries.
+    #[must_use]
+    pub fn parts(&self) -> Vec<(&'static str, u64)> {
+        let mut parts = [
+            ("slot", self.slot),
+            ("memory", self.memory),
+            ("disk", self.disk),
+            ("warm hold", self.warm),
+            ("exclusive", self.exclusive),
+            ("urgent", self.urgent),
+            ("kept target", self.kept),
+            ("behind queue", self.queue),
+            ("idle", self.idle),
+        ]
+        .into_iter()
+        .filter(|(_, ms)| *ms > 0)
+        .collect::<Vec<_>>();
+        parts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        parts
+    }
+}
+
+/// What admission reserved and expected for a build, recorded beside its
+/// measured outcome so over- and under-reservations stay visible.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Reservation {
+    /// Memory reserved in bytes (measured peak, `unmeasured_memory_gib`, or
+    /// the whole host memory budget when unmeasured runs exclusively).
+    pub memory: u64,
+    pub memory_measured: bool,
+    /// Free disk reserved for output growth in bytes.
+    pub disk: u64,
+    pub disk_measured: bool,
+    /// Expected build wall time in milliseconds, when history gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_ms: Option<u64>,
+}
+
 /// Why a build waits for a busy slot: building cold in an idle one was
 /// expected to take `cold_ms`, waiting for `slot` and building there
 /// `wait_ms`.
@@ -998,6 +1125,12 @@ pub enum EventKind {
         /// How long its longest-waiting request waited in the queue.
         #[serde(default)]
         queued_ms: u64,
+        /// How its queued time split across wait reasons.
+        #[serde(default, skip_serializing_if = "QueueWait::is_empty")]
+        wait_time: QueueWait,
+        /// What admission reserved and expected when the build started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reservation: Option<Reservation>,
         compiled: u64,
         fresh: u64,
         /// What the build and its processes used, when it ran.
@@ -1009,6 +1142,8 @@ pub enum EventKind {
     Dropped {
         operation: Operation,
         revision: Revision,
+        #[serde(default, skip_serializing_if = "QueueWait::is_empty")]
+        wait_time: QueueWait,
     },
     /// A queued build was given up before it started, as `reason` says.
     Refused {
@@ -1016,6 +1151,8 @@ pub enum EventKind {
         operation: Operation,
         revision: Revision,
         reason: String,
+        #[serde(default, skip_serializing_if = "QueueWait::is_empty")]
+        wait_time: QueueWait,
     },
     /// A running build nobody waited for any more was stopped.
     Cancelled {
@@ -1077,6 +1214,8 @@ pub enum Answer {
         build_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         test_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "QueueWait::is_empty")]
+        wait_time: QueueWait,
     },
     /// It was answered without a build, as `reason` says.
     Rejected { reason: String },

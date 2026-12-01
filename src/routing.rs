@@ -499,6 +499,7 @@ mod tests {
                     slots: Vec::new(),
                     queue: Vec::new(),
                     draining: false,
+                    version: None,
                 },
             }),
         )
