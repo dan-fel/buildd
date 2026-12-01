@@ -1453,8 +1453,10 @@ impl<D: Distance> Scheduler<D> {
             .sum()
     }
 
-    /// Chooses what idle slots give up to cover `shortage`: what builds used
-    /// longest ago first, across every measured idle slot but `keep`. Kept
+    /// Chooses what idle slots give up to cover `shortage`: across measured
+    /// idle slots other than `keep`, cold incremental caches and test files go
+    /// before compiled units, and slots above their fair share of the disk
+    /// budget give up their excess before smaller slots are touched. Kept
     /// targets are outside the budget: they go only to cover the floor,
     /// after everything else. None while an eviction is under way, or when
     /// no such slot has anything to give up. The slots it chooses from are
@@ -1466,6 +1468,7 @@ impl<D: Distance> Scheduler<D> {
             return None;
         }
         let floor = shortage.under_floor > 0;
+        let recent = SystemTime::now() - IN_USE;
         let mut candidates = self
             .slots
             .iter()
@@ -1479,7 +1482,14 @@ impl<D: Distance> Scheduler<D> {
                     .enumerate()
                     .filter(move |(_, evictable)| floor || !evictable.kept())
                     .map(move |(item, evictable)| {
-                        ((evictable.kept(), slot.last_use(evictable)), index, item)
+                        let last_use = slot.last_use(evictable);
+                        let is_recent = last_use.0 > recent;
+                        let is_unit = matches!(evictable.kind, Kind::Unit(_));
+                        (
+                            (evictable.kept(), is_recent, is_unit, last_use),
+                            index,
+                            item,
+                        )
                     })
             })
             .collect::<Vec<_>>();
@@ -1487,6 +1497,7 @@ impl<D: Distance> Scheduler<D> {
         // Each shared file contributes only after its last chosen owner.
         let mut linked = HashMap::<(usize, usize), Vec<usize>>::new();
         let mut remaining = HashMap::new();
+        let mut slot_used = HashMap::<usize, u64>::new();
         for (index, slot) in self
             .slots
             .iter()
@@ -1496,6 +1507,7 @@ impl<D: Distance> Scheduler<D> {
             let Some(inventory) = &slot.inventory else {
                 continue;
             };
+            slot_used.insert(index, slot.size.unwrap_or(0).saturating_sub(slot.kept));
             for (file, shared) in inventory.shared.iter().enumerate() {
                 remaining.insert((index, file), shared.owners.len());
                 for owner in &shared.owners {
@@ -1503,7 +1515,6 @@ impl<D: Distance> Scheduler<D> {
                 }
             }
         }
-        let recent = SystemTime::now() - IN_USE;
         let cushion = (self.build_headroom / 10).min(EVICT_CUSHION);
         let budget_goal = if shortage.over_budget > 0 {
             shortage.over_budget.saturating_add(cushion)
@@ -1515,32 +1526,57 @@ impl<D: Distance> Scheduler<D> {
         } else {
             0
         };
+        let fair_share = if self.capacity > 1 && self.disk_budget < u64::MAX {
+            Some(self.disk_budget / self.capacity as u64)
+        } else {
+            None
+        };
         let (mut bytes, mut freed) = (0, 0);
         let mut chosen = BTreeMap::<usize, Vec<usize>>::new();
-        for ((kept, last_use), index, item) in candidates {
-            let covered = bytes >= shortage.over_budget && freed >= shortage.under_floor;
-            if covered
-                && (kept || last_use.0 > recent || (bytes >= budget_goal && freed >= floor_goal))
-            {
-                break;
-            }
-            let inventory = self.slots[index].inventory.as_ref().expect("listed above");
-            if !inventory.items[item].kept() {
-                bytes += inventory.items[item].bytes;
-            }
-            freed += inventory.items[item].freeable;
-            for file in linked.get(&(index, item)).into_iter().flatten() {
-                let owners = remaining.get_mut(&(index, *file)).expect("listed above");
-                *owners -= 1;
-                if *owners == 0 {
-                    let shared = &inventory.shared[*file];
-                    bytes += shared.bytes;
-                    if !shared.external {
-                        freed += shared.bytes;
+        let mut picked = vec![false; candidates.len()];
+        let passes: &[Option<u64>] = match fair_share {
+            Some(share) => &[Some(share), None],
+            None => &[None],
+        };
+        for &oversized_above in passes {
+            for (pos, &((kept, is_recent, _, _), index, item)) in candidates.iter().enumerate() {
+                if picked[pos] {
+                    continue;
+                }
+                let covered = bytes >= shortage.over_budget && freed >= shortage.under_floor;
+                if covered && (kept || is_recent || (bytes >= budget_goal && freed >= floor_goal)) {
+                    break;
+                }
+                if let Some(share) = oversized_above
+                    && (kept || slot_used.get(&index).copied().unwrap_or(0) <= share)
+                {
+                    continue;
+                }
+                picked[pos] = true;
+                let inventory = self.slots[index].inventory.as_ref().expect("listed above");
+                let mut slot_delta = 0_u64;
+                if !inventory.items[item].kept() {
+                    bytes += inventory.items[item].bytes;
+                    slot_delta += inventory.items[item].bytes;
+                }
+                freed += inventory.items[item].freeable;
+                for file in linked.get(&(index, item)).into_iter().flatten() {
+                    let owners = remaining.get_mut(&(index, *file)).expect("listed above");
+                    *owners -= 1;
+                    if *owners == 0 {
+                        let shared = &inventory.shared[*file];
+                        bytes += shared.bytes;
+                        slot_delta += shared.bytes;
+                        if !shared.external {
+                            freed += shared.bytes;
+                        }
                     }
                 }
+                if let Some(used) = slot_used.get_mut(&index) {
+                    *used = used.saturating_sub(slot_delta);
+                }
+                chosen.entry(index).or_default().push(item);
             }
-            chosen.entry(index).or_default().push(item);
         }
         if chosen.is_empty() {
             return None;
@@ -4520,6 +4556,72 @@ mod tests {
         // covers the 2-byte shortage (recent: 8) and does not take kept for cushion.
         let eviction = scheduler.evict(floor(2), None).unwrap();
         assert_eq!(removed(&eviction), [(0, vec!["debug/recent".into()])]);
+    }
+
+    #[test]
+    fn eviction_trims_oversized_slots_and_cold_incremental_caches_first() {
+        let mut scheduler = scheduler(2);
+        scheduler.disk_budget = 100; // fair share = 50 per slot
+        for index in 0..2 {
+            scheduler.restore(
+                "/repo/.git".into(),
+                index,
+                Some(revision("old")),
+                SlotRecord::default(),
+            );
+        }
+        let due = scheduler.measurement_due(Instant::now() + MEASURE_QUIET);
+        assert_eq!(measures(&due), [0, 1]);
+        let old = SystemTime::now() - IN_USE - Duration::from_secs(600);
+        // Slot 0 is small (20 bytes, below fair share 50) with an older unit.
+        scheduler.measured(
+            SlotKey(0),
+            Ok(Inventory {
+                total: 20,
+                items: vec![Evictable {
+                    paths: vec![PathBuf::from("/target/debug/deps/libold.rlib")],
+                    kind: Kind::Unit("debug/old".into()),
+                    written: old,
+                    freeable: 20,
+                    bytes: 20,
+                }],
+                shared: Vec::new(),
+            }),
+        );
+        // Total is 110 (over_budget 10): measuring slot 1 triggers eviction,
+        // and oversized slot 1's cold incremental cache goes first, leaving
+        // smaller slot 0's compiled unit intact.
+        let effects = scheduler.measured(
+            SlotKey(1),
+            Ok(Inventory {
+                total: 90,
+                items: vec![
+                    Evictable {
+                        paths: vec![PathBuf::from("/target/debug/deps/libnew.rlib")],
+                        kind: Kind::Unit("debug/new".into()),
+                        written: old + Duration::from_secs(60),
+                        freeable: 40,
+                        bytes: 40,
+                    },
+                    Evictable {
+                        paths: vec![PathBuf::from("/target/debug/incremental/crate-a")],
+                        kind: Kind::Cache,
+                        written: old + Duration::from_secs(120),
+                        freeable: 50,
+                        bytes: 50,
+                    },
+                ],
+                shared: Vec::new(),
+            }),
+        );
+        let eviction = effects
+            .iter()
+            .find(|effect| matches!(effect, Effect::Evict(_)))
+            .expect("over-budget triggers eviction");
+        assert_eq!(
+            removed(eviction),
+            [(1, vec!["debug/incremental/crate-a".into()])]
+        );
     }
 
     #[test]
