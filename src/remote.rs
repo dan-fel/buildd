@@ -51,6 +51,12 @@ fn serve(remote: &Remote) -> Result<Child, String> {
         .map_err(|error| format!("could not run ssh: {error}"))
 }
 
+/// Deadline for one-line remote RPCs (`capacity`, `activity`, `mirror`,
+/// `failures`, `forecast`) over a fresh SSH session. `ConnectTimeout=5` still
+/// fails unreachable hosts quickly, while giving saturated build hosts room
+/// above 3 s to answer.
+const ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
 /// Sends `request` to `remote`'s daemon and reads its one-line answer.
 fn ask<T: DeserializeOwned>(
     remote: &Remote,
@@ -61,7 +67,7 @@ fn ask<T: DeserializeOwned>(
         serve(remote)?,
         request,
         requester,
-        std::time::Instant::now() + std::time::Duration::from_secs(3),
+        std::time::Instant::now() + ASK_TIMEOUT,
         8 * 1024 * 1024,
     )
     .map_err(|error| format!("{} ({}): {error}", remote.name, remote.ssh))?;

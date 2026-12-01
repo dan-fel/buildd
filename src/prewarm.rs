@@ -16,7 +16,9 @@
 //! that target at the branch's latest commit, so a later run of the same
 //! commit into it, such as a release, finds nothing to compile.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::config::{Prewarm, prewarm_operation};
@@ -26,6 +28,21 @@ use crate::protocol::{BuildRequest, Message};
 
 /// How often branches are looked at.
 const POLL: Duration = Duration::from_secs(60);
+
+/// One in-flight prewarm submission. Shutting its socket down withdraws the
+/// obsolete request (and any remote `buildd serve` session waiting on it)
+/// before a newer commit takes its place.
+struct ActiveBuild {
+    stream: crate::socket::UnixStream,
+    superseded: Arc<AtomicBool>,
+}
+
+impl ActiveBuild {
+    fn supersede(self) {
+        self.superseded.store(true, Ordering::Relaxed);
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
 
 /// Follows `prewarms` on a thread of its own for as long as the daemon runs.
 pub(crate) fn spawn(home: &Path, prewarms: Vec<Prewarm>) {
@@ -37,9 +54,13 @@ pub(crate) fn spawn(home: &Path, prewarms: Vec<Prewarm>) {
         .name("buildd-prewarm".into())
         .spawn(move || {
             let mut seen = vec![None; prewarms.len()];
+            let mut active = prewarms
+                .iter()
+                .map(|prewarm| (0..prewarm.builds.len()).map(|_| None).collect::<Vec<_>>())
+                .collect::<Vec<_>>();
             loop {
-                for (prewarm, seen) in prewarms.iter().zip(&mut seen) {
-                    match follow(&home, prewarm, seen.as_deref()) {
+                for ((prewarm, seen), active) in prewarms.iter().zip(&mut seen).zip(&mut active) {
+                    match follow(&home, prewarm, seen.as_deref(), active) {
                         Ok(commit) => *seen = Some(commit),
                         Err(error) => log!("prewarm of {}: {error}", prewarm.branch),
                     }
@@ -53,7 +74,12 @@ pub(crate) fn spawn(home: &Path, prewarms: Vec<Prewarm>) {
 }
 
 /// Builds `prewarm`'s branch if it moved from `seen`; returns its commit.
-fn follow(home: &Path, prewarm: &Prewarm, seen: Option<&str>) -> Result<String, String> {
+fn follow(
+    home: &Path,
+    prewarm: &Prewarm,
+    seen: Option<&str>,
+    active: &mut [Option<ActiveBuild>],
+) -> Result<String, String> {
     let mut resolve = git::command(&prewarm.repository);
     resolve
         .args(["rev-parse", "--verify", "--quiet"])
@@ -72,8 +98,11 @@ fn follow(home: &Path, prewarm: &Prewarm, seen: Option<&str>) -> Result<String, 
         prewarm.branch,
         &commit[..commit.len().min(10)]
     );
-    for build in &prewarm.builds {
-        submit(home, prewarm, &worktree, build)?;
+    for (build, slot) in prewarm.builds.iter().zip(active.iter_mut()) {
+        if let Some(previous) = slot.take() {
+            previous.supersede();
+        }
+        *slot = Some(submit(home, prewarm, &worktree, build)?);
     }
     Ok(commit)
 }
@@ -104,8 +133,15 @@ fn check_out(repository: &Path, worktree: &Path, commit: &str) -> Result<(), Str
 }
 
 /// Asks this daemon for `build` of `worktree` as optional work, on a thread
-/// that waits for it and logs how it ended.
-fn submit(home: &Path, prewarm: &Prewarm, worktree: &Path, build: &[String]) -> Result<(), String> {
+/// that waits for it and logs how it ended. Returns a handle whose
+/// [`ActiveBuild::supersede`] withdraws the request when a newer commit
+/// arrives.
+fn submit(
+    home: &Path,
+    prewarm: &Prewarm,
+    worktree: &Path,
+    build: &[String],
+) -> Result<ActiveBuild, String> {
     let operation = prewarm_operation(build)?;
     let request = BuildRequest {
         directory: worktree.to_owned(),
@@ -119,14 +155,20 @@ fn submit(home: &Path, prewarm: &Prewarm, worktree: &Path, build: &[String]) -> 
         urgent: false,
         optional: true,
     };
-    let home: PathBuf = home.to_owned();
+    let stream = crate::client::connect(home).map_err(|error| error.to_string())?;
+    let control = stream
+        .try_clone()
+        .map_err(|error| format!("could not clone prewarm connection: {error}"))?;
+    let superseded = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::clone(&superseded);
     let described = build.join(" ");
     std::thread::Builder::new()
         .name("buildd-prewarm-build".into())
         .spawn(move || {
-            let ended = crate::client::connect(&home)
-                .map_err(|error| error.to_string())
-                .and_then(|stream| crate::client::build(stream, request, |_| {}));
+            let ended = crate::client::build(stream, request, |_| {});
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
             match ended {
                 Ok(Message::Finished { outcome, .. }) if outcome.success() => {}
                 Ok(Message::Finished { outcome, .. }) => {
@@ -136,6 +178,72 @@ fn submit(home: &Path, prewarm: &Prewarm, worktree: &Path, build: &[String]) -> 
                 Err(error) => log!("prewarm build {described}: {error}"),
             }
         })
-        .map(drop)
-        .map_err(|error| format!("could not start a prewarm build: {error}"))
+        .map_err(|error| format!("could not start a prewarm build: {error}"))?;
+    Ok(ActiveBuild {
+        stream: control,
+        superseded,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead as _, BufReader, Read as _};
+
+    use super::*;
+    use crate::snapshot::tests::TempDir;
+
+    fn git(directory: &Path, args: &[&str]) {
+        let mut command = git::command(directory);
+        command.args(args);
+        git::run(command).unwrap();
+    }
+
+    #[test]
+    fn moving_branch_withdraws_the_previous_prewarm_connection() {
+        let repository = TempDir::new();
+        git(&repository.0, &["init", "-q", "-b", "main"]);
+        git(&repository.0, &["config", "user.email", "test@example.com"]);
+        git(&repository.0, &["config", "user.name", "Test"]);
+        std::fs::write(repository.0.join("a.txt"), "one\n").unwrap();
+        git(&repository.0, &["add", "a.txt"]);
+        git(&repository.0, &["commit", "-q", "-m", "first"]);
+
+        let home = TempDir::new();
+        let listener = crate::socket::UnixListener::bind(crate::config::socket(&home.0)).unwrap();
+        let prewarm = Prewarm {
+            repository: repository.0.clone(),
+            branch: "main".into(),
+            os: None,
+            host: None,
+            builds: vec![vec!["check".into()]],
+        };
+        let mut active = vec![None];
+        let first = follow(&home.0, &prewarm, None, &mut active).unwrap();
+        let (first_conn, _) = listener.accept().unwrap();
+        let mut first_reader = BufReader::new(first_conn);
+        let mut line = String::new();
+        first_reader.read_line(&mut line).unwrap();
+        assert!(line.contains("\"optional\":true"), "{line}");
+
+        std::fs::write(repository.0.join("a.txt"), "two\n").unwrap();
+        git(&repository.0, &["add", "a.txt"]);
+        git(&repository.0, &["commit", "-q", "-m", "second"]);
+
+        let second = follow(&home.0, &prewarm, Some(&first), &mut active).unwrap();
+        assert_ne!(first, second);
+        let mut byte = [0_u8; 1];
+        assert_eq!(
+            first_reader.read(&mut byte).unwrap(),
+            0,
+            "the superseded prewarm connection closed"
+        );
+        let (second_conn, _) = listener.accept().unwrap();
+        let mut second_reader = BufReader::new(second_conn);
+        line.clear();
+        second_reader.read_line(&mut line).unwrap();
+        assert!(line.contains("\"optional\":true"), "{line}");
+        if let Some(build) = active.pop().flatten() {
+            build.supersede();
+        }
+    }
 }
