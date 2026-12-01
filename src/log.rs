@@ -2,7 +2,46 @@
 //! starting with the local time, so a log read hours later says when.
 
 use std::fmt;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
+
+/// How large `daemon.log` grows before it moves aside to `daemon.log.1`.
+pub const LOG_FILE_LIMIT: u64 = 20 << 20;
+
+static LOG_FILE: OnceLock<Mutex<PathBuf>> = OnceLock::new();
+
+/// Directs [`log!`] lines to `path`, rotating it to `path.1` once it reaches
+/// [`LOG_FILE_LIMIT`]. Unset in foreground runs and tests, which write to
+/// standard error.
+pub fn to_file(path: PathBuf) {
+    let _ = LOG_FILE.set(Mutex::new(path));
+}
+
+/// Moves `path` aside to `path.1` when it is at or above `limit` bytes.
+pub fn rotate_if_full(path: &Path, limit: u64) -> std::io::Result<()> {
+    if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() >= limit) {
+        let backup = backup_path(path);
+        std::fs::rename(path, backup)?;
+    }
+    Ok(())
+}
+
+fn backup_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".1");
+    PathBuf::from(name)
+}
+
+fn append_rotated(path: &Path, limit: u64, line: &str) -> std::io::Result<()> {
+    rotate_if_full(path, limit)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    file.write_all(line.as_bytes())
+}
 
 /// Writes a line to the daemon's log, its standard error.
 macro_rules! log {
@@ -13,7 +52,14 @@ macro_rules! log {
 pub(crate) use log;
 
 pub(crate) fn write(message: fmt::Arguments<'_>) {
-    eprintln!("{} buildd: {message}", local_time(SystemTime::now()));
+    let line = format!("{} buildd: {message}\n", local_time(SystemTime::now()));
+    if let Some(lock) = LOG_FILE.get()
+        && let Ok(path) = lock.lock()
+        && append_rotated(&path, LOG_FILE_LIMIT, &line).is_ok()
+    {
+        return;
+    }
+    eprint!("{line}");
 }
 
 /// `at` in the local time zone, as `2026-10-06 12:34:56`.
@@ -118,5 +164,19 @@ mod tests {
                 _ => assert!(byte.is_ascii_digit(), "{text}"),
             }
         }
+    }
+
+    #[test]
+    fn daemon_log_rotates_once_it_reaches_the_limit() {
+        let dir = crate::snapshot::tests::TempDir::new();
+        let path = dir.0.join("daemon.log");
+        append_rotated(&path, 16, "first line 12345\n").unwrap();
+        assert!(!backup_path(&path).exists());
+        append_rotated(&path, 16, "second\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(backup_path(&path)).unwrap(),
+            "first line 12345\n"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second\n");
     }
 }

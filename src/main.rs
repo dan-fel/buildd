@@ -75,12 +75,13 @@ usage:
       the tests and errors that fail most often, trees whose outcome
       changed between runs (flaky tests), the slowest tests, and where each
       build's log is. With --os, on the remote host for OS.
-  buildd waits [--hours N] [--json]
+  buildd waits [--hours N] [--hosts] [--json]
       Sum up how long the builds asked of this daemon in the last N hours
       (24) waited for their results, wherever they were built: in total,
-      as median, 90th and 99th percentile, by command and host, and how
-      much of it went to queues, compiling and tests. Optional work, which
-      nobody waits for, is left out.
+      as median, 90th and 99th percentile, by command and host, by wait
+      reason, and top rejections, skipped hosts and withdrawals. With
+      --hosts, also query each enabled host's cache, eviction and
+      reservation health. Optional work, which nobody waits for, is left out.
   buildd drain | undrain
       Stop taking new builds, letting running and queued ones end (to keep
       the machine quiet, as for a benchmark), or take them again.
@@ -128,7 +129,7 @@ fn main() -> ExitCode {
     };
     let result = config::home().and_then(|home| match command {
         Some(command) => build(&home, command, args.collect(), name == "plan"),
-        None if name == "daemon" => daemon(&home),
+        None if name == "daemon" => daemon(&home, args.collect()),
         None if name == "top" => {
             let remote_home = home.clone();
             top::run(
@@ -153,7 +154,10 @@ fn main() -> ExitCode {
     })
 }
 
-fn daemon(home: &Path) -> Result<ExitCode, String> {
+fn daemon(home: &Path, args: Vec<String>) -> Result<ExitCode, String> {
+    if args.iter().any(|arg| arg == "--log-file") {
+        buildd::log::to_file(home.join("daemon.log"));
+    }
     let config = config::Config::load(home)?;
     match buildd::daemon::run(home, config)? {}
 }
@@ -568,6 +572,7 @@ fn failures(home: &Path, args: Vec<String>) -> Result<ExitCode, String> {
 
 fn waits(home: &Path, args: Vec<String>) -> Result<ExitCode, String> {
     let mut hours = 24;
+    let mut hosts = false;
     let mut json = false;
     let mut args = args.into_iter();
     while let Some(argument) = args.next() {
@@ -579,20 +584,127 @@ fn waits(home: &Path, args: Vec<String>) -> Result<ExitCode, String> {
                     .parse()
                     .map_err(|_| "--hours takes a whole number".to_owned())?;
             }
+            "--hosts" => hosts = true,
             "--json" => json = true,
             other => return Err(format!("unknown option `{other}`\n{USAGE}")),
         }
     }
     let waits = client::waits(connect(home)?, hours)?;
+    let health = if hosts {
+        Some(client::fleet_health(connect(home)?, hours)?)
+    } else {
+        None
+    };
     if json {
-        println!(
-            "{}",
-            serde_json::to_string(&waits).expect("waits serialize")
-        );
+        if let Some(health) = health {
+            println!(
+                "{}",
+                serde_json::to_string(&serde_json::json!({
+                    "waits": waits,
+                    "health": health,
+                }))
+                .expect("waits and health serialize")
+            );
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string(&waits).expect("waits serialize")
+            );
+        }
     } else {
         print!("{}", render_waits(&waits, hours));
+        if let Some(health) = health {
+            print!("{}", render_health(&health, hours));
+        }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn render_health(hosts: &[buildd::protocol::RemoteHealth], hours: u64) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "\nhost health (last {hours} h)");
+    for host in hosts {
+        match &host.health {
+            Err(error) => {
+                let _ = writeln!(out, "  {} ({}): unavailable: {error}", host.name, host.os);
+            }
+            Ok(health) => {
+                let version = health
+                    .version
+                    .as_deref()
+                    .map_or_else(String::new, |v| format!(" [{v}]"));
+                let total_crates = health.compiled + health.fresh;
+                let fresh = if total_crates > 0 {
+                    #[expect(clippy::cast_precision_loss, reason = "crate counts fit f64")]
+                    let pct = health.fresh as f64 * 100.0 / total_crates as f64;
+                    format!("{pct:.1}% fresh")
+                } else {
+                    "no crates".to_owned()
+                };
+                let slots = if health.max_slot_bytes > 0 {
+                    format!(
+                        " · slots {}–{}",
+                        gib(health.min_slot_bytes),
+                        gib(health.max_slot_bytes)
+                    )
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    out,
+                    "  {}{version} ({}): {} builds · {fresh} · {} evictions ({} tiny, {} in-use, {}) · {} held · {} refused{slots} · {} waiters",
+                    host.name,
+                    host.os,
+                    health.builds,
+                    health.evictions,
+                    health.tiny_evictions,
+                    health.in_use_evictions,
+                    gib(health.evicted_bytes),
+                    health.held,
+                    health.refused,
+                    health.total_waiters,
+                );
+                if !health.wait_time.is_empty() {
+                    let parts = health
+                        .wait_time
+                        .parts()
+                        .into_iter()
+                        .map(|(name, ms)| format!("{name} {}", duration(ms)))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    let _ = writeln!(out, "    queued {}: {parts}", duration(health.queued_ms),);
+                }
+                if health.memory_reserved_samples > 0 && health.memory_actual_bytes > 0 {
+                    #[expect(clippy::cast_precision_loss, reason = "ratios for people")]
+                    let ratio =
+                        health.memory_reserved_bytes as f64 / health.memory_actual_bytes as f64;
+                    let avg_res = health.memory_reserved_bytes / health.memory_reserved_samples;
+                    let avg_act = health.memory_actual_bytes / health.memory_reserved_samples;
+                    let _ = writeln!(
+                        out,
+                        "    memory reserved {ratio:.1}x actual (avg {} vs {}, {} samples)",
+                        gib(avg_res),
+                        gib(avg_act),
+                        health.memory_reserved_samples,
+                    );
+                }
+                if let Some(avg_disk) = health
+                    .disk_reserved_bytes
+                    .checked_div(health.disk_reserved_samples)
+                {
+                    let _ = writeln!(
+                        out,
+                        "    disk reserved avg {} ({} samples)",
+                        gib(avg_disk),
+                        health.disk_reserved_samples,
+                    );
+                }
+            }
+        }
+    }
+    out
 }
 
 /// A duration as people compare them: 4.2 s, 38 s, 6.5 min, 2.1 h.
@@ -1072,11 +1184,14 @@ fn start_daemon(home: &Path) -> Result<(), String> {
             .open(&log)
     };
     std::fs::create_dir_all(home)
-        .and_then(|()| Ok((open_log()?, open_log()?)))
+        .and_then(|()| {
+            let _ = buildd::log::rotate_if_full(&log, buildd::log::LOG_FILE_LIMIT);
+            Ok((open_log()?, open_log()?))
+        })
         .and_then(|(stdout, stderr)| {
             let mut daemon = std::process::Command::new(std::env::current_exe()?);
             daemon
-                .arg("daemon")
+                .args(["daemon", "--log-file"])
                 .env("BUILDD_HOME", home)
                 .stdin(Stdio::null())
                 .stdout(stdout)

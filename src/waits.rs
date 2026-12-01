@@ -11,10 +11,13 @@
 
 use std::collections::HashMap;
 
-use crate::protocol::{Answer, CauseGroup, Event, EventKind, WaitGroup, Waits};
+use crate::protocol::{Answer, CauseGroup, Event, EventKind, HostHealth, Status, WaitGroup, Waits};
 
 /// Maximum grouped causes kept per breakdown in [`Waits`].
 const MAX_CAUSES: usize = 10;
+/// Evictions freeing less than this count as tiny, flagging micro-eviction
+/// thrashing.
+const TINY_EVICTION_BYTES: u64 = 50 << 20;
 
 #[derive(Default)]
 struct GroupAcc {
@@ -166,6 +169,82 @@ pub(crate) fn summarize(events: &[Event], since_ms: u64) -> Waits {
     waits.pass_ons = top_causes(pass_ons, true);
     waits.withdrawals = top_causes(withdrawals, true);
     waits
+}
+
+/// Summarizes one host's cache, eviction, queue and reservation health over
+/// events at or after `since_ms`, combined with its live `status`.
+pub(crate) fn summarize_health(events: &[Event], since_ms: u64, status: &Status) -> HostHealth {
+    let mut health = HostHealth {
+        since_ms,
+        version: status.version.clone(),
+        ..HostHealth::default()
+    };
+    for event in events.iter().filter(|event| event.at_ms >= since_ms) {
+        match &event.kind {
+            EventKind::Finished {
+                queued_ms,
+                wait_time,
+                reservation,
+                compiled,
+                fresh,
+                usage,
+                ..
+            } => {
+                health.builds += 1;
+                health.compiled = health.compiled.saturating_add(*compiled);
+                health.fresh = health.fresh.saturating_add(*fresh);
+                health.queued_ms = health.queued_ms.saturating_add(*queued_ms);
+                health.wait_time.merge(*wait_time);
+                if let Some(reservation) = reservation {
+                    health.disk_reserved_samples += 1;
+                    health.disk_reserved_bytes =
+                        health.disk_reserved_bytes.saturating_add(reservation.disk);
+                    if let Some(usage) = usage {
+                        health.memory_reserved_samples += 1;
+                        health.memory_reserved_bytes = health
+                            .memory_reserved_bytes
+                            .saturating_add(reservation.memory);
+                        health.memory_actual_bytes =
+                            health.memory_actual_bytes.saturating_add(usage.peak_memory);
+                    }
+                }
+            }
+            EventKind::Held { .. } => health.held += 1,
+            EventKind::Refused { .. } => health.refused += 1,
+            EventKind::Replaced { .. } => health.replaced += 1,
+            EventKind::Preempted { .. } => health.preempted += 1,
+            EventKind::Evicted { freed, in_use, .. } => {
+                health.evictions += 1;
+                if *freed < TINY_EVICTION_BYTES {
+                    health.tiny_evictions += 1;
+                }
+                if *in_use > 0 {
+                    health.in_use_evictions += 1;
+                }
+                health.evicted_bytes = health.evicted_bytes.saturating_add(*freed);
+            }
+            _ => {}
+        }
+    }
+    let mut min_slot = u64::MAX;
+    let mut max_slot = 0_u64;
+    for slot in &status.slots {
+        if let Some(size) = slot.size
+            && size > 0
+        {
+            min_slot = min_slot.min(size);
+            max_slot = max_slot.max(size);
+        }
+        if let Some(build) = &slot.build {
+            health.total_waiters += build.who.len();
+        }
+    }
+    for queued in &status.queue {
+        health.total_waiters += queued.who.len();
+    }
+    health.min_slot_bytes = if min_slot == u64::MAX { 0 } else { min_slot };
+    health.max_slot_bytes = max_slot;
+    health
 }
 
 /// Collapses volatile per-request numbers (free GiB, wait seconds, hashes)
@@ -421,5 +500,174 @@ mod tests {
         assert_eq!(waits.all.requests, 0);
         assert_eq!(waits.all.p99_ms, 0);
         assert!(waits.commands.is_empty());
+    }
+
+    #[test]
+    fn health_summarizes_fresh_rate_evictions_reservations_and_live_slots() {
+        use crate::protocol::{
+            BuildReport, QueuedBuild, Reservation, RunningBuild, Shortage, SlotStatus, Usage,
+        };
+        let tree = |s: &str| serde_json::from_value(serde_json::Value::String(s.into())).unwrap();
+        let op = Operation {
+            command: Command::Clippy,
+            args: Vec::new(),
+            rustflags: Vec::new(),
+            kept_target: None,
+        };
+        let wait_time = QueueWait {
+            memory: 4_000,
+            ..QueueWait::default()
+        };
+        let events = [
+            Event {
+                at_ms: 10,
+                kind: EventKind::Finished {
+                    slot: "s/0".into(),
+                    who: vec!["a".into()],
+                    operation: op.clone(),
+                    revision: tree("t1"),
+                    outcome: Outcome::Exited { code: 0 },
+                    build_ms: 5_000,
+                    test_ms: None,
+                    skipped: 0,
+                    queued_ms: 4_000,
+                    wait_time,
+                    reservation: Some(Reservation {
+                        memory: 24 << 30,
+                        memory_measured: false,
+                        disk: 10 << 30,
+                        disk_measured: false,
+                        expected_ms: Some(3_000),
+                    }),
+                    compiled: 10,
+                    fresh: 90,
+                    usage: Some(Box::new(Usage {
+                        cpu_ms: 8_000,
+                        peak_memory: 4 << 30,
+                        test_memory: None,
+                    })),
+                    report: BuildReport::default(),
+                },
+            },
+            Event {
+                at_ms: 11,
+                kind: EventKind::Evicted {
+                    shortage: Shortage {
+                        over_budget: 0,
+                        under_floor: 1 << 20,
+                    },
+                    freed: 10 << 20,
+                    caches: 1,
+                    units: 2,
+                    test_files: 0,
+                    in_use: 1,
+                    slots: vec!["s/1".into()],
+                },
+            },
+            Event {
+                at_ms: 12,
+                kind: EventKind::Evicted {
+                    shortage: Shortage {
+                        over_budget: 1 << 30,
+                        under_floor: 0,
+                    },
+                    freed: 2 << 30,
+                    caches: 0,
+                    units: 5,
+                    test_files: 0,
+                    in_use: 0,
+                    slots: vec!["s/1".into()],
+                },
+            },
+        ];
+        let status = Status {
+            jobs: 8,
+            idle_jobs: 4,
+            capacity: 2,
+            disk_budget: 50 << 30,
+            disk_used: 35 << 30,
+            kept_disk: 0,
+            free_disk: Some(40 << 30),
+            min_free: 10 << 30,
+            build_headroom: 10 << 30,
+            disk_reserved: 0,
+            disk_wait: None,
+            undersized: false,
+            memory: 24 << 30,
+            memory_in_use: 0,
+            unmeasured_memory: None,
+            draining: false,
+            version: Some("abc1234567".into()),
+            slots: vec![
+                SlotStatus {
+                    name: "s/0".into(),
+                    worktree: None,
+                    size: Some(5 << 30),
+                    chore: None,
+                    build: Some(RunningBuild {
+                        revision: tree("t2"),
+                        operation: op.clone(),
+                        who: vec!["w1".into()],
+                        elapsed_ms: 100,
+                        compiled: 0,
+                        fresh: 0,
+                        cancelled: false,
+                        preempted: false,
+                        exclusive: false,
+                        urgent: false,
+                        tokens: 4,
+                        phase: crate::protocol::Phase::Compiling,
+                    }),
+                    duplicated: None,
+                    last: None,
+                },
+                SlotStatus {
+                    name: "s/1".into(),
+                    worktree: None,
+                    size: Some(30 << 30),
+                    chore: None,
+                    build: None,
+                    duplicated: None,
+                    last: None,
+                },
+            ],
+            queue: vec![QueuedBuild {
+                revision: tree("t3"),
+                operation: op,
+                who: vec!["w2".into(), "w3".into()],
+                waited_ms: 500,
+                exclusive: false,
+                urgent: false,
+                optional: false,
+                estimate_ms: None,
+                wait: None,
+            }],
+        };
+        let health = summarize_health(&events, 10, &status);
+        assert_eq!(health.version.as_deref(), Some("abc1234567"));
+        assert_eq!((health.builds, health.compiled, health.fresh), (1, 10, 90));
+        assert_eq!(health.wait_time.memory, 4_000);
+        assert_eq!(
+            (
+                health.evictions,
+                health.tiny_evictions,
+                health.in_use_evictions
+            ),
+            (2, 1, 1)
+        );
+        assert_eq!(health.evicted_bytes, (10 << 20) + (2 << 30));
+        assert_eq!(
+            (
+                health.memory_reserved_samples,
+                health.memory_reserved_bytes,
+                health.memory_actual_bytes
+            ),
+            (1, 24 << 30, 4 << 30)
+        );
+        assert_eq!(
+            (health.min_slot_bytes, health.max_slot_bytes),
+            (5 << 30, 30 << 30)
+        );
+        assert_eq!(health.total_waiters, 3);
     }
 }

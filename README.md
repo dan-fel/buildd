@@ -26,6 +26,7 @@ buildd plan test --workspace           # preview placement without building
 buildd top                             # live builds, queues and resources
 buildd failures                        # recent failures and their logs
 buildd waits                           # how long builds kept you waiting, and where
+buildd waits --hosts                   # plus per-host cache, eviction and reservation health
 ```
 
 Use `buildd help` for all commands and options. buildd's options go before

@@ -94,6 +94,12 @@ pub enum Request {
     /// `hours` waited for their results, wherever they were built, from the
     /// event file. Answered with one [`Waits`].
     Waits { hours: u64 },
+    /// Summarize this daemon's cache, eviction, queue and reservation health
+    /// over the last `hours`. Answered with one [`HostHealth`].
+    Health { hours: u64 },
+    /// Summarize [`HostHealth`] across this host and every enabled remote in
+    /// parallel. Answered with `Vec<RemoteHealth>`.
+    FleetHealth { hours: u64 },
 }
 
 /// How long the builds clients asked for since `since_ms` waited, from
@@ -183,6 +189,51 @@ pub struct CauseGroup {
 pub struct SkippedHost {
     pub host: String,
     pub reason: String,
+}
+
+/// One host's internal cache, eviction, queue and reservation health over a
+/// window, from its own event log and live status.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HostHealth {
+    pub since_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub builds: u64,
+    pub compiled: u64,
+    pub fresh: u64,
+    pub queued_ms: u64,
+    #[serde(default, skip_serializing_if = "QueueWait::is_empty")]
+    pub wait_time: QueueWait,
+    pub held: u64,
+    pub refused: u64,
+    pub replaced: u64,
+    pub preempted: u64,
+    pub evictions: u64,
+    /// Evictions that freed under 50 MiB, flagging micro-eviction thrashing.
+    pub tiny_evictions: u64,
+    /// Evictions that removed artifacts used in the last ten minutes.
+    pub in_use_evictions: u64,
+    pub evicted_bytes: u64,
+    /// Finished builds that recorded both a memory reservation and peak usage.
+    pub memory_reserved_samples: u64,
+    pub memory_reserved_bytes: u64,
+    pub memory_actual_bytes: u64,
+    /// Finished builds that recorded a disk reservation.
+    pub disk_reserved_samples: u64,
+    pub disk_reserved_bytes: u64,
+    /// Smallest and largest non-empty measured slot size on this host.
+    pub min_slot_bytes: u64,
+    pub max_slot_bytes: u64,
+    /// Total waiters attached to running and queued builds right now.
+    pub total_waiters: usize,
+}
+
+/// One host's health in a fleet-wide [`Request::FleetHealth`] response.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RemoteHealth {
+    pub name: String,
+    pub os: String,
+    pub health: Result<HostHealth, String>,
 }
 
 /// The builds that failed since `since_ms`, summed up to find what keeps

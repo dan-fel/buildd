@@ -27,9 +27,9 @@ use crate::memory;
 use crate::passed::{self, PassedBinary};
 use crate::products::{self, Product};
 use crate::protocol::{
-    Activity, Answer, BuildReport, BuildRequest, Capacity, EventKind, Failures, Forecast, Message,
-    Mirror, Outcome, Plan, RemoteActivity, Request, RevisionRequest, SkippedHost, Status,
-    TestMemory, Usage, Waits,
+    Activity, Answer, BuildReport, BuildRequest, Capacity, EventKind, Failures, Forecast,
+    HostHealth, Message, Mirror, Outcome, Plan, RemoteActivity, RemoteHealth, Request,
+    RevisionRequest, SkippedHost, Status, TestMemory, Usage, Waits,
 };
 use crate::remote;
 use crate::run::{self, RunDirectory};
@@ -50,6 +50,9 @@ const TERMINATION_GRACE: Duration = Duration::from_secs(5);
 const OUTPUT_GRACE: Duration = Duration::from_secs(2);
 /// Space can disappear without a build finishing or a client asking for it.
 const DISK_INTERVAL: Duration = Duration::from_secs(1);
+/// Scheduler event-loop ticks slower than this are logged so stalls that
+/// delay capacity probes stay visible.
+const EVENT_STALL: Duration = Duration::from_millis(200);
 
 /// What the scheduler thread hears about.
 enum Event {
@@ -149,6 +152,32 @@ enum Event {
         inventory: Result<Inventory, String>,
         workspace: Option<Workspace>,
     },
+}
+
+impl Event {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Cache { .. } => "cache",
+            Self::CacheCompleted { .. } => "cache_completed",
+            Self::Submit { .. } => "submit",
+            Self::Withdraw { .. } => "withdraw",
+            Self::Status { .. } => "status",
+            Self::Capacity { .. } => "capacity",
+            Self::Forecast { .. } => "forecast",
+            Self::Activity { .. } => "activity",
+            Self::Drain { .. } => "drain",
+            Self::Output { .. } => "output",
+            Self::Crate { .. } => "crate",
+            Self::BuildScript { .. } => "build_script",
+            Self::Testing { .. } => "testing",
+            Self::Copying { .. } => "copying",
+            Self::Tested { .. } => "tested",
+            Self::Exited { .. } => "exited",
+            Self::Report { .. } => "report",
+            Self::Evicted { .. } => "evicted",
+            Self::Measured { .. } => "measured",
+        }
+    }
 }
 
 /// Runs the daemon for `home`. It returns only when it cannot start.
@@ -407,6 +436,14 @@ impl Connection {
             Ok(Request::Waits { hours }) => {
                 let _ = write_line(&mut stream, &self.waits(hours));
             }
+            Ok(Request::Health { hours }) => {
+                if let Some(health) = self.health(hours) {
+                    let _ = write_line(&mut stream, &health);
+                }
+            }
+            Ok(Request::FleetHealth { hours }) => {
+                let _ = write_line(&mut stream, &self.fleet_health(hours));
+            }
             Ok(Request::Failures { hours, os }) => {
                 let failures = match os {
                     Some(os) if os != std::env::consts::OS => self
@@ -654,6 +691,65 @@ impl Connection {
             &EventFile::new(&self.home).read(),
             u64::try_from(since_ms).expect("milliseconds since 1970 fit u64"),
         )
+    }
+
+    /// Cache, eviction, queue and reservation health of this host over the
+    /// last `hours`.
+    fn health(&self, hours: u64) -> Option<HostHealth> {
+        let (reply, status) = crossbeam_channel::bounded(1);
+        self.events.send(Event::Status { reply }).ok()?;
+        let status = status.recv().ok()?;
+        let since = SystemTime::now()
+            .checked_sub(Duration::from_secs(hours.saturating_mul(3600)))
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        let since_ms = since
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("the clock is past 1970")
+            .as_millis();
+        Some(crate::waits::summarize_health(
+            &EventFile::new(&self.home).read(),
+            u64::try_from(since_ms).expect("milliseconds since 1970 fit u64"),
+            &status,
+        ))
+    }
+
+    /// Health of this host and every enabled remote, asked in parallel.
+    fn fleet_health(&self, hours: u64) -> Vec<RemoteHealth> {
+        let enabled = {
+            let router = self.router.lock().expect("router cannot panic");
+            router.hosts(&self.remotes)
+        };
+        std::thread::scope(|scope| {
+            let asked = enabled
+                .iter()
+                .filter(|host| host.enabled)
+                .map(|host| {
+                    let host = host.clone();
+                    scope.spawn(move || {
+                        let health = if host.name == "local" {
+                            self.health(hours)
+                                .ok_or_else(|| "local daemon status unavailable".to_owned())
+                        } else {
+                            let remote = self
+                                .remotes
+                                .iter()
+                                .find(|remote| remote.name == host.name)
+                                .expect("configured host");
+                            remote::health(&self.home, remote, hours)
+                        };
+                        RemoteHealth {
+                            name: host.name,
+                            os: host.os,
+                            health,
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
+            asked
+                .into_iter()
+                .map(|asked| asked.join().expect("asking host health does not panic"))
+                .collect()
+        })
     }
 
     /// What each remote host's daemon does, asked in parallel.
@@ -1470,6 +1566,8 @@ impl Daemon {
                     panic!("the daemon holds a sender of its own events")
                 }
             };
+            let event_name = event.name();
+            let started = Instant::now();
             self.scheduler
                 .observe_disk(slot::free_disk(&self.home).ok());
             let effects = match event {
@@ -1652,6 +1750,10 @@ impl Daemon {
                 self.cache_work
                     .try_send(work)
                     .expect("one live cache worker owns its work");
+            }
+            let elapsed = started.elapsed();
+            if elapsed >= EVENT_STALL {
+                log!("scheduler: {event_name} took {} ms", elapsed.as_millis());
             }
         }
     }

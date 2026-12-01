@@ -63,6 +63,14 @@ pub(crate) fn failures(_home: &Path, remote: &Remote, _hours: u64) -> Result<Fai
     Err(refused(remote))
 }
 
+pub(crate) fn health(
+    _home: &Path,
+    remote: &Remote,
+    _hours: u64,
+) -> Result<crate::protocol::HostHealth, String> {
+    Err(refused(remote))
+}
+
 pub(crate) fn build(
     remote: &Remote,
     _source: &Source,

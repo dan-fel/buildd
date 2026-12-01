@@ -418,6 +418,16 @@ pub(crate) fn failures(_home: &Path, remote: &Remote, hours: u64) -> Result<Fail
     ask::<Result<Failures, String>>(remote, &Request::Failures { hours, os: None }, None)?
 }
 
+/// Internal cache, eviction, queue and reservation health of `remote` over
+/// the last `hours`.
+pub(crate) fn health(
+    _home: &Path,
+    remote: &Remote,
+    hours: u64,
+) -> Result<crate::protocol::HostHealth, String> {
+    ask(remote, &Request::Health { hours }, None)
+}
+
 /// Pushes tree `revision` of `source`'s repository into `remote`'s mirror
 /// of it, and returns the mirror's project name.
 fn push(

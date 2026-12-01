@@ -16,6 +16,8 @@ const KEPT_EVENTS: usize = 200;
 const SPEED_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 /// How large the event file grows before it moves aside.
 const EVENT_FILE_LIMIT: u64 = 10 << 20;
+/// How many rotated event files (`events.jsonl.1`..`.N`) are kept for hindsight.
+const EVENT_BACKUPS: usize = 4;
 
 pub(crate) struct ActivityLog {
     started: SystemTime,
@@ -88,11 +90,18 @@ impl EventFile {
         }
     }
 
-    /// Every event in the file and the one before it, oldest first. A line
-    /// that is not an event, such as one cut short by a crash, is left out.
+    fn backup(&self, index: usize) -> PathBuf {
+        self.path.with_extension(format!("jsonl.{index}"))
+    }
+
+    /// Every event in the rotated backups and current file, oldest first. A
+    /// line that is not an event, such as one cut short by a crash, is left
+    /// out.
     pub(crate) fn read(&self) -> Vec<Event> {
-        [self.path.with_extension("jsonl.1"), self.path.clone()]
-            .iter()
+        (1..=EVENT_BACKUPS)
+            .rev()
+            .map(|index| self.backup(index))
+            .chain(std::iter::once(self.path.clone()))
             .filter_map(|path| std::fs::read_to_string(path).ok())
             .flat_map(|text| {
                 text.lines()
@@ -108,7 +117,13 @@ impl EventFile {
         let full =
             std::fs::metadata(&self.path).is_ok_and(|metadata| metadata.len() >= EVENT_FILE_LIMIT);
         let written = if full {
-            std::fs::rename(&self.path, self.path.with_extension("jsonl.1"))
+            for index in (1..EVENT_BACKUPS).rev() {
+                let from = self.backup(index);
+                if from.exists() {
+                    let _ = std::fs::rename(&from, self.backup(index + 1));
+                }
+            }
+            std::fs::rename(&self.path, self.backup(1))
         } else {
             Ok(())
         }
@@ -448,6 +463,16 @@ mod tests {
             EVENT_FILE_LIMIT
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 1);
+        // A second rotation shifts .1 to .2 and keeps events readable oldest first.
+        let mut padded = std::fs::read(&path).unwrap();
+        padded.resize(usize::try_from(EVENT_FILE_LIMIT).unwrap(), b'\n');
+        std::fs::write(&path, padded).unwrap();
+        log.record(SystemTime::now(), requested("/b", false));
+        assert!(home.0.join("events.jsonl.2").exists());
+        let read = EventFile::new(&home.0).read();
+        assert_eq!(read.len(), 2);
+        assert_eq!(read[0].kind, requested("/a", false));
+        assert_eq!(read[1].kind, requested("/b", false));
     }
 
     fn empty_status() -> Status {
