@@ -98,6 +98,12 @@ pub(crate) const MEASURE_QUIET: Duration = Duration::from_secs(2);
 pub(crate) const MEASURE_DUE: u32 = 8;
 /// What builds used this recently is in use: evicting it means the budget
 /// or free disk is below what builds use.
+/// Extra cold space an eviction reclaims past a small shortage, so a build
+/// writing near the floor or budget does not trigger a stream of tiny
+/// evictions. Never takes kept targets or artifacts used within [`IN_USE`].
+const EVICT_CUSHION: u64 = 1 << 30;
+
+/// How long an artifact stays protected from being treated as cold.
 const IN_USE: Duration = Duration::from_secs(10 * 60);
 /// How many compilations a slot remembers what their latest build used,
 /// the most recently run ones: many one-off selections can grow the record
@@ -454,21 +460,17 @@ impl Slot {
         }
     }
 
-    /// What the latest measured build of `compilation` added to its
-    /// target, else the most a build of the same command in the same
-    /// directory added.
+    /// What the latest measured build of `compilation` added to its target.
+    /// Other selections of the same command (such as `--workspace`) can add
+    /// orders of magnitude more and do not speak for a selection with no
+    /// history of its own.
     fn added(&self, compilation: &Compilation) -> Option<u64> {
-        let expected = |alike: &dyn Fn(&Compilation) -> bool| {
-            self.compilations
-                .iter()
-                .filter(|run| alike(&run.compilation))
-                .filter_map(|run| run.disk)
-                .map(|disk| disk.added)
-                .max()
-        };
-        expected(&|run| run == compilation).or_else(|| {
-            expected(&|run| run.prefix == compilation.prefix && run.command == compilation.command)
-        })
+        self.compilations
+            .iter()
+            .filter(|run| &run.compilation == compilation)
+            .filter_map(|run| run.disk)
+            .map(|disk| disk.added)
+            .max()
     }
 
     /// Its target holds what `inventory` found, or an unknown amount.
@@ -1479,10 +1481,25 @@ impl<D: Distance> Scheduler<D> {
                 }
             }
         }
+        let recent = SystemTime::now() - IN_USE;
+        let cushion = (self.build_headroom / 10).min(EVICT_CUSHION);
+        let budget_goal = if shortage.over_budget > 0 {
+            shortage.over_budget.saturating_add(cushion)
+        } else {
+            0
+        };
+        let floor_goal = if shortage.under_floor > 0 {
+            shortage.under_floor.saturating_add(cushion)
+        } else {
+            0
+        };
         let (mut bytes, mut freed) = (0, 0);
         let mut chosen = BTreeMap::<usize, Vec<usize>>::new();
-        for (_, index, item) in candidates {
-            if bytes >= shortage.over_budget && freed >= shortage.under_floor {
+        for ((kept, last_use), index, item) in candidates {
+            let covered = bytes >= shortage.over_budget && freed >= shortage.under_floor;
+            if covered
+                && (kept || last_use.0 > recent || (bytes >= budget_goal && freed >= floor_goal))
+            {
                 break;
             }
             let inventory = self.slots[index].inventory.as_ref().expect("listed above");
@@ -4337,6 +4354,134 @@ mod tests {
         assert_eq!(growth(&scheduler, Some(1)), scheduler.build_headroom);
         // A new slot lacks both units.
         assert_eq!(growth(&scheduler, None), 35 << 30);
+    }
+
+    #[test]
+    fn a_selection_without_disk_history_does_not_inherit_another_selections_growth() {
+        let mut scheduler = scheduler(1);
+        scheduler.build_headroom = 10 << 30;
+        let workspace = Compilation::new(
+            Path::new(""),
+            &Operation {
+                command: Command::Nextest,
+                args: vec!["--workspace".into()],
+                rustflags: Vec::new(),
+                kept_target: None,
+            },
+        );
+        let scoped = Compilation::new(
+            Path::new(""),
+            &Operation {
+                command: Command::Nextest,
+                args: vec!["-p".into(), "small".into()],
+                rustflags: Vec::new(),
+                kept_target: None,
+            },
+        );
+        scheduler.restore(
+            "/repo/.git".into(),
+            0,
+            Some(revision("old")),
+            SlotRecord {
+                compilations: vec![CompilationRun {
+                    compilation: workspace.clone(),
+                    at: now(),
+                    units: BTreeSet::new(),
+                    build_ms: Some(1),
+                    peak_memory: Some(1),
+                    test_memory: None,
+                    disk: Some(DiskUse { added: 32 << 30 }),
+                }],
+                ..SlotRecord::default()
+            },
+        );
+        // The workspace build still reserves its own measured growth.
+        assert_eq!(
+            scheduler.growth(Path::new("/repo/.git"), Some(0), &workspace),
+            Growth {
+                bytes: 32 << 30,
+                measured: true,
+            }
+        );
+        // A different selection of the same command does not inherit 32 GiB.
+        assert_eq!(
+            scheduler.growth(Path::new("/repo/.git"), Some(0), &scoped),
+            Growth {
+                bytes: 10 << 30,
+                measured: false,
+            }
+        );
+    }
+
+    #[test]
+    fn eviction_reclaims_a_cold_cushion_without_taking_recent_or_kept_artifacts() {
+        let mut scheduler = scheduler(1);
+        scheduler.build_headroom = 100; // cushion = 10 bytes
+        scheduler.restore(
+            "/repo/.git".into(),
+            0,
+            Some(revision("old")),
+            SlotRecord::default(),
+        );
+        let [Effect::Measure(_)] = &scheduler.measurement_due(Instant::now() + MEASURE_QUIET)[..]
+        else {
+            panic!("restored slot is measured");
+        };
+        let old = SystemTime::now() - IN_USE - Duration::from_secs(60);
+        let fresh = SystemTime::now();
+        let unit = |name: &str, written: SystemTime, bytes: u64| Evictable {
+            paths: vec![PathBuf::from(format!("/target/{name}"))],
+            kind: Kind::Unit(name.to_owned()),
+            written,
+            freeable: bytes,
+            bytes,
+        };
+        let kept = Evictable {
+            paths: vec![PathBuf::from("/target/.kept/release")],
+            kind: Kind::Unit(kept_unit("release")),
+            written: old,
+            freeable: 50,
+            bytes: 50,
+        };
+        let floor = |under_floor| Shortage {
+            over_budget: 0,
+            under_floor,
+        };
+        // Cold units (5 + 6 + 7 = 18), one recent unit (8), one kept target (50).
+        scheduler.measured(
+            SlotKey(0),
+            Ok(Inventory {
+                total: 5 + 6 + 7 + 8 + 50,
+                items: vec![
+                    unit("debug/cold-1", old, 5),
+                    unit("debug/cold-2", old + Duration::from_secs(1), 6),
+                    unit("debug/cold-3", old + Duration::from_secs(2), 7),
+                    unit("debug/recent", fresh, 8),
+                    kept,
+                ],
+                shared: Vec::new(),
+            }),
+        );
+        // A 2-byte floor shortage reclaims cold items to cover 2 + 10 = 12 bytes
+        // (cold-1: 5, cold-2: 6, cold-3: 7 => 18), stopping before recent/kept.
+        let eviction = scheduler.evict(floor(2), None).unwrap();
+        assert_eq!(
+            removed(&eviction),
+            [(
+                0,
+                vec![
+                    "debug/cold-1".into(),
+                    "debug/cold-2".into(),
+                    "debug/cold-3".into(),
+                ]
+            )]
+        );
+        scheduler.evicted(vec![(SlotKey(0), Ok(()))]);
+
+        // With only recent and kept left, a 2-byte shortage takes only what
+        // covers the 2-byte shortage (recent: 8) and does not take kept for cushion.
+        let eviction = scheduler.evict(floor(2), None).unwrap();
+        assert_eq!(removed(&eviction), [(0, vec!["debug/recent".into()])]);
     }
 
     #[test]
