@@ -1,6 +1,7 @@
 //! What a build runs: Cargo's subcommands, and how buildd runs them in a
 //! slot, or `run`, a command of the client's own.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -72,6 +73,33 @@ impl fmt::Display for Command {
         formatter.write_str(self.as_str())
     }
 }
+
+/// Environment variables that would take the slot's target, checkout,
+/// compiler, output format or parallelism out of buildd's hands.
+const RESERVED_ENV: [&str; 22] = [
+    "CARGO_TARGET_DIR",
+    "CARGO_BUILD_TARGET_DIR",
+    "CARGO_BUILD_JOBS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_MAKEFLAGS",
+    "CARGO_TERM_COLOR",
+    "CARGO_TERM_PROGRESS_WHEN",
+    "RUSTFLAGS",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "RUST_TEST_THREADS",
+    "BUILDD_OUT",
+    "BUILDD_JOBS",
+    "BUILDD_TREE",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+];
 
 /// Cargo and nextest options that would take the slot's target, checkout,
 /// output format or parallelism out of buildd's hands.
@@ -256,6 +284,12 @@ pub struct Operation {
     /// one gets a fresh target that goes with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_target: Option<String>,
+    /// Extra environment variables passed to Cargo or the command: kept out
+    /// of [`Compilation`] so runtime test variables reuse the slot's warm
+    /// compiled units, while keeping distinct runs from merging or skipping
+    /// tests.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
 }
 
 impl Operation {
@@ -267,8 +301,30 @@ impl Operation {
     /// ASCII letters, digits, `.`, `_` and `-`, not starting with `.`.
     ///
     /// # Errors
-    /// Names the first reserved argument, or what a `run` lacks.
+    /// Names the first reserved argument, invalid environment variable, or
+    /// what a `run` lacks.
     pub fn validate(&self) -> Result<(), String> {
+        for (name, value) in &self.env {
+            if name.is_empty() || name.contains('=') || name.contains('\0') {
+                return Err(format!("`{name}` is not a valid environment variable name"));
+            }
+            if value.contains('\0') {
+                return Err(format!(
+                    "environment variable `{name}` cannot contain a NUL byte"
+                ));
+            }
+            if matches!(name.as_str(), "RUSTFLAGS" | "CARGO_ENCODED_RUSTFLAGS") {
+                return Err(format!(
+                    "`{name}` is not allowed with --env: use --rustflags instead"
+                ));
+            }
+            if RESERVED_ENV.contains(&name.as_str()) {
+                return Err(format!(
+                    "`{name}` is not allowed with --env: buildd chooses the target directory, \
+                     checkout, compiler, output format and parallelism"
+                ));
+            }
+        }
         if !self.command.uses_cargo() {
             if self.args.first().is_none_or(String::is_empty) {
                 return Err("run needs a command to run".into());
@@ -343,7 +399,7 @@ impl Operation {
     /// filters, filtersets or arguments after `--`.
     #[must_use]
     pub fn runs_every_test(&self) -> bool {
-        if self.command != Command::Nextest {
+        if self.command != Command::Nextest || !self.env.is_empty() {
             return false;
         }
         // A nextest profile other than the default may choose other tests
@@ -417,6 +473,9 @@ impl Operation {
 
 impl fmt::Display for Operation {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (name, value) in &self.env {
+            write!(formatter, "{name}={value} ")?;
+        }
         if !self.rustflags.is_empty() {
             write!(formatter, "RUSTFLAGS='{}' ", self.rustflags.join(" "))?;
         }
@@ -456,6 +515,7 @@ pub(crate) fn command(
     }
     command
         .args(&operation.args)
+        .envs(&operation.env)
         .env("CARGO_TARGET_DIR", target)
         .env("CARGO_TERM_COLOR", "never")
         .env("CARGO_TERM_PROGRESS_WHEN", "never")
@@ -542,6 +602,7 @@ mod tests {
             args: args.iter().map(|argument| (*argument).to_owned()).collect(),
             rustflags: Vec::new(),
             kept_target: None,
+            env: std::collections::BTreeMap::new(),
         }
     }
 
@@ -749,6 +810,7 @@ mod tests {
                     args: args.iter().map(|argument| (*argument).to_owned()).collect(),
                     rustflags: Vec::new(),
                     kept_target: None,
+                    env: std::collections::BTreeMap::new(),
                 },
             )
         };
@@ -856,5 +918,47 @@ mod tests {
             kept(Command::Run, "a").to_string(),
             "run --keep-target a make"
         );
+    }
+
+    #[test]
+    fn env_variables_validate_share_compilation_and_keep_runs_distinct() {
+        let mut with_env = Operation {
+            command: Command::Nextest,
+            ..operation(&["-p", "app"])
+        };
+        with_env.env.insert("UPDATE_SNAPSHOT".into(), "1".into());
+        assert_eq!(with_env.validate(), Ok(()));
+        // Runtime env vars reuse the same compiled units as plain nextest.
+        let plain = Operation {
+            command: Command::Nextest,
+            ..operation(&["-p", "app"])
+        };
+        assert_eq!(
+            Compilation::new(Path::new(""), &with_env),
+            Compilation::new(Path::new(""), &plain)
+        );
+        // Custom env runs neither skip previously passed binaries nor merge with plain runs.
+        assert!(!with_env.runs_every_test());
+        assert!(plain.runs_every_test());
+        assert_eq!(with_env.merged(&plain), None);
+        assert_eq!(with_env.to_string(), "UPDATE_SNAPSHOT=1 nextest -p app");
+
+        // Reserved buildd/Cargo/rustc/git variables are rejected.
+        for reserved in [
+            "CARGO_TARGET_DIR",
+            "RUSTFLAGS",
+            "CARGO_ENCODED_RUSTFLAGS",
+            "CARGO_BUILD_JOBS",
+            "RUSTC_WRAPPER",
+            "BUILDD_OUT",
+            "GIT_DIR",
+        ] {
+            let mut bad = plain.clone();
+            bad.env.insert(reserved.into(), "x".into());
+            assert!(bad.validate().is_err(), "{reserved} must be rejected");
+        }
+        let mut bad_name = plain.clone();
+        bad_name.env.insert("A=B".into(), "1".into());
+        assert!(bad_name.validate().is_err());
     }
 }

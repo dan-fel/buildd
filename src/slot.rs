@@ -1417,6 +1417,7 @@ mod tests {
                         args: vec!["--lib".into()],
                         rustflags: Vec::new(),
                         kept_target: None,
+                        env: std::collections::BTreeMap::new(),
                     },
                 ),
                 at: 7,

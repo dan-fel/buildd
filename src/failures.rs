@@ -161,6 +161,7 @@ mod tests {
                     args: vec!["--workspace".into()],
                     rustflags: Vec::new(),
                     kept_target: None,
+                    env: std::collections::BTreeMap::new(),
                 },
                 revision: serde_json::from_value(serde_json::Value::String(tree.into())).unwrap(),
                 outcome: Outcome::Exited { code },

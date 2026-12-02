@@ -288,6 +288,7 @@ mod tests {
             args: Vec::new(),
             rustflags: Vec::new(),
             kept_target: None,
+            env: std::collections::BTreeMap::new(),
         }
     }
 
@@ -391,6 +392,7 @@ mod tests {
                         args: args.iter().map(|arg| (*arg).to_owned()).collect(),
                         rustflags: Vec::new(),
                         kept_target: None,
+                        env: std::collections::BTreeMap::new(),
                     },
                     revision: tree("t"),
                     outcome: Outcome::Exited { code: 0 },

@@ -54,6 +54,78 @@ impl GitDistance {
 }
 
 impl Distance for GitDistance {
+    fn warm(&mut self, repository: &Path, from: &[Revision], to: &Revision) {
+        let gone = |tree: &Revision| {
+            self.gone
+                .get(&(repository.to_owned(), tree.clone()))
+                .is_some_and(|since| since.elapsed() < GONE_FOR)
+        };
+        if gone(to) {
+            return;
+        }
+        let mut missing = Vec::new();
+        let mut seen = HashSet::new();
+        for tree in from {
+            if tree == to || gone(tree) || !seen.insert(tree.clone()) {
+                continue;
+            }
+            let (low, high) = if tree < to { (tree, to) } else { (to, tree) };
+            let key = (repository.to_owned(), low.clone(), high.clone());
+            if !self.known.contains_key(&key) {
+                missing.push((tree.clone(), low.clone(), high.clone()));
+            }
+        }
+        if missing.len() < 2 {
+            return;
+        }
+        let results = std::thread::scope(|scope| {
+            let handles = missing
+                .into_iter()
+                .map(|(tree, low, high)| {
+                    scope.spawn(move || {
+                        let paths = git::changed_paths(repository, &low, &high);
+                        let gone_tree = paths.is_err() && !git::has_tree(repository, &tree);
+                        (tree, low, high, paths, gone_tree)
+                    })
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("git diff-tree thread does not panic"))
+                .collect::<Vec<_>>()
+        });
+        for (tree, low, high, paths, gone_tree) in results {
+            match paths {
+                Ok(paths) => {
+                    let distance = match self.workspaces.get(repository) {
+                        Some(workspace) => workspace.weigh(paths.iter().map(String::as_str)),
+                        None => paths.len() as u64,
+                    };
+                    if self.known.len() >= KNOWN_DISTANCES {
+                        self.known.clear();
+                    }
+                    self.known
+                        .insert((repository.to_owned(), low, high), distance);
+                }
+                Err(error) => {
+                    if gone_tree {
+                        log!(
+                            "tree {} is gone from {}: not compared for {} min",
+                            tree.short(),
+                            repository.display(),
+                            GONE_FOR.as_secs() / 60
+                        );
+                        self.gone.retain(|_, since| since.elapsed() < GONE_FOR);
+                        self.gone
+                            .insert((repository.to_owned(), tree), Instant::now());
+                    } else {
+                        log!("could not compare trees: {error}");
+                    }
+                }
+            }
+        }
+    }
+
     /// `from` is a tree a slot or a running build holds, `to` the one a
     /// request asks for.
     fn distance(&mut self, repository: &Path, from: &Revision, to: &Revision) -> u64 {
@@ -390,5 +462,42 @@ mod tests {
         distance.known.insert(key("/one"), 3);
         distance.learn("/one".into(), workspace());
         assert_eq!(distance.known.get(&key("/one")), Some(&3));
+    }
+
+    #[test]
+    fn warm_populates_multiple_slot_distances_and_records_gone_trees() {
+        use crate::snapshot::tests::{git, repository};
+        let repository = repository();
+        let git_directory = repository.0.join(".git");
+        let first = Revision::of_tree(git(&repository.0, &["rev-parse", "HEAD^{tree}"]).trim());
+        std::fs::write(repository.0.join("a.txt"), "one\n").unwrap();
+        git(&repository.0, &["add", "a.txt"]);
+        git(&repository.0, &["commit", "-m", "second"]);
+        let second = Revision::of_tree(git(&repository.0, &["rev-parse", "HEAD^{tree}"]).trim());
+        std::fs::write(repository.0.join("b.txt"), "two\n").unwrap();
+        git(&repository.0, &["add", "b.txt"]);
+        git(&repository.0, &["commit", "-m", "third"]);
+        let third = Revision::of_tree(git(&repository.0, &["rev-parse", "HEAD^{tree}"]).trim());
+        let missing = Revision::of_tree("2222222222222222222222222222222222222222");
+
+        let mut distance = GitDistance::default();
+        distance.warm(
+            &git_directory,
+            &[
+                first.clone(),
+                second.clone(),
+                missing.clone(),
+                first.clone(),
+            ],
+            &third,
+        );
+        // Remove the repo to prove subsequent lookups come from cache / gone map.
+        std::fs::remove_dir_all(&repository.0).unwrap();
+        assert_eq!(distance.distance(&git_directory, &first, &third), 2);
+        assert_eq!(distance.distance(&git_directory, &second, &third), 1);
+        assert_eq!(
+            distance.distance(&git_directory, &missing, &third),
+            u64::MAX
+        );
     }
 }

@@ -341,6 +341,7 @@ mod tests {
                     args: Vec::new(),
                     rustflags: Vec::new(),
                     kept_target: None,
+                    env: std::collections::BTreeMap::new(),
                 },
                 host: Some(host.into()),
                 optional: false,
@@ -513,6 +514,7 @@ mod tests {
             args: Vec::new(),
             rustflags: Vec::new(),
             kept_target: None,
+            env: std::collections::BTreeMap::new(),
         };
         let wait_time = QueueWait {
             memory: 4_000,

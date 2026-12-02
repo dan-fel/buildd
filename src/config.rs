@@ -301,6 +301,7 @@ pub fn prewarm_operation(build: &[String]) -> Result<crate::cargo::Operation, St
         args,
         rustflags: Vec::new(),
         kept_target,
+        env: std::collections::BTreeMap::new(),
     };
     operation.validate()?;
     Ok(operation)

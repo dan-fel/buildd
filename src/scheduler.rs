@@ -116,6 +116,10 @@ const COMPILE_COST_DECAY: f64 = 0.99;
 /// How far apart two trees of a repository are, as the work Cargo redoes
 /// when a slot holding one is checked out to the other.
 pub(crate) trait Distance {
+    /// Pre-computes distances from each tree in `from` to `to` when
+    /// comparing against multiple slots can run in parallel.
+    fn warm(&mut self, _repository: &Path, _from: &[Revision], _to: &Revision) {}
+
     fn distance(&mut self, repository: &Path, from: &Revision, to: &Revision) -> u64;
 }
 
@@ -2518,6 +2522,15 @@ impl<D: Distance> Scheduler<D> {
         compilation: &Compilation,
         include_busy: bool,
     ) -> Vec<(usize, SlotPlan)> {
+        if let Some(to) = revision {
+            let from = self
+                .slots
+                .iter()
+                .filter(|slot| slot.repository == repository && (include_busy || !slot.busy()))
+                .filter_map(|slot| slot.revision.clone())
+                .collect::<Vec<_>>();
+            self.distance.warm(repository, &from, to);
+        }
         let (needed, known) = needed(&self.slots, repository, compilation);
         let mut plans = Vec::new();
         for (index, slot) in self.slots.iter().enumerate() {
@@ -2927,6 +2940,16 @@ impl<D: Distance> Scheduler<D> {
         let needed = needed?;
         let cost = self.compile_cost.get(repository)?;
         let cold_ms = cost.ms(work)?;
+        let running_revisions = self
+            .slots
+            .iter()
+            .filter_map(|slot| slot.job.filter(|_| slot.repository == repository))
+            .filter_map(|job_id| {
+                let running = &self.jobs[&job_id];
+                self.remaining_ms(running).map(|_| running.revision.clone())
+            })
+            .collect::<Vec<_>>();
+        self.distance.warm(repository, &running_revisions, revision);
         let mut best: Option<(Hold, usize)> = None;
         for (index, slot) in self.slots.iter().enumerate() {
             let Some(running) = slot.job.filter(|_| slot.repository == repository) else {
@@ -3208,6 +3231,7 @@ mod tests {
             args: Vec::new(),
             rustflags: Vec::new(),
             kept_target: None,
+            env: std::collections::BTreeMap::new(),
         }
     }
 
@@ -3252,6 +3276,7 @@ mod tests {
                 args: args.iter().map(|argument| (*argument).to_owned()).collect(),
                 rustflags: Vec::new(),
                 kept_target: None,
+                env: std::collections::BTreeMap::new(),
             },
             label: None,
             copy_to: None,
@@ -4553,6 +4578,7 @@ mod tests {
                 args: vec!["--workspace".into()],
                 rustflags: Vec::new(),
                 kept_target: None,
+                env: std::collections::BTreeMap::new(),
             },
         );
         let scoped = Compilation::new(
@@ -4562,6 +4588,7 @@ mod tests {
                 args: vec!["-p".into(), "small".into()],
                 rustflags: Vec::new(),
                 kept_target: None,
+                env: std::collections::BTreeMap::new(),
             },
         );
         scheduler.restore(
@@ -5404,6 +5431,7 @@ mod tests {
                                 args: Vec::new(),
                                 rustflags: Vec::new(),
                                 kept_target: None,
+                                env: std::collections::BTreeMap::new(),
                             },
                         ),
                         at,
@@ -5954,6 +5982,7 @@ mod tests {
             args: vec!["-p".into(), "small".into()],
             rustflags: Vec::new(),
             kept_target: None,
+            env: std::collections::BTreeMap::new(),
         };
         assert_eq!(
             scheduler.forecast_memory(Path::new("/repo/.git"), Path::new(""), &operation),
@@ -6109,6 +6138,7 @@ mod tests {
             args: vec!["make".into()],
             rustflags: Vec::new(),
             kept_target: None,
+            env: std::collections::BTreeMap::new(),
         };
         assert_eq!(
             scheduler.forecast_memory(Path::new("/repo/.git"), Path::new(""), &operation),
@@ -6328,6 +6358,7 @@ mod tests {
                     args: Vec::new(),
                     rustflags: Vec::new(),
                     kept_target: None,
+                    env: std::collections::BTreeMap::new(),
                 }
             ),
             Some(8)
@@ -7157,6 +7188,7 @@ mod tests {
                         args: vec!["release.sh".into()],
                         rustflags: Vec::new(),
                         kept_target: Some(name.into()),
+                        env: std::collections::BTreeMap::new(),
                     },
                     None => check(),
                 },

@@ -178,6 +178,23 @@ impl Event {
             Self::Measured { .. } => "measured",
         }
     }
+
+    /// Whether this event can change slot availability, queue membership,
+    /// memory or disk reservations and needs a fresh free-disk observation
+    /// before handling.
+    fn may_schedule(&self) -> bool {
+        matches!(
+            self,
+            Self::Cache { .. }
+                | Self::CacheCompleted { .. }
+                | Self::Submit { .. }
+                | Self::Withdraw { .. }
+                | Self::Testing { .. }
+                | Self::Exited { .. }
+                | Self::Evicted { .. }
+                | Self::Measured { .. }
+        )
+    }
 }
 
 /// Runs the daemon for `home`. It returns only when it cannot start.
@@ -1567,9 +1584,12 @@ impl Daemon {
                 }
             };
             let event_name = event.name();
+            let may_schedule = event.may_schedule();
             let started = Instant::now();
-            self.scheduler
-                .observe_disk(slot::free_disk(&self.home).ok());
+            if may_schedule {
+                self.scheduler
+                    .observe_disk(slot::free_disk(&self.home).ok());
+            }
             let effects = match event {
                 Event::Cache { operation, reply } => {
                     let (response, effects) =
@@ -1741,10 +1761,23 @@ impl Daemon {
             for effect in effects {
                 self.apply(effect);
             }
-            self.scheduler
-                .observe_disk(slot::free_disk(&self.home).ok());
-            for effect in self.scheduler.maintain() {
-                self.apply(effect);
+            let now = Instant::now();
+            if self
+                .scheduler
+                .next_measurement()
+                .is_some_and(|at| at <= now)
+            {
+                for effect in self.scheduler.measurement_due(now) {
+                    self.apply(effect);
+                }
+            }
+            if now >= next_disk {
+                self.scheduler
+                    .observe_disk(slot::free_disk(&self.home).ok());
+                for effect in self.scheduler.maintain() {
+                    self.apply(effect);
+                }
+                next_disk = now + DISK_INTERVAL;
             }
             if let Some(work) = self.cache.take_work() {
                 self.cache_work
@@ -2223,6 +2256,7 @@ impl Building {
                 .collect(),
             rustflags: self.start.operation.rustflags.clone(),
             kept_target: None,
+            env: std::collections::BTreeMap::new(),
         };
         let (status, compiled, products) = self.cargo(lease, &compile).map_err(failed)?;
         if !status.success() {

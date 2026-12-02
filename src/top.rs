@@ -1060,6 +1060,7 @@ mod tests {
             args: vec!["-p".into(), package.into()],
             rustflags: Vec::new(),
             kept_target: None,
+            env: std::collections::BTreeMap::new(),
         }
     }
 
@@ -1127,6 +1128,7 @@ mod tests {
                                 args: Vec::new(),
                                 rustflags: Vec::new(),
                                 kept_target: None,
+                                env: std::collections::BTreeMap::new(),
                             },
                             outcome: Outcome::Exited { code: 0 },
                             build_ms: 300_000,
@@ -1446,6 +1448,7 @@ mod tests {
             ],
             rustflags: Vec::new(),
             kept_target: None,
+            env: std::collections::BTreeMap::new(),
         };
         activity.status.queue[0].operation = Operation {
             command: Command::Nextest,
@@ -1463,6 +1466,7 @@ mod tests {
             .collect(),
             rustflags: Vec::new(),
             kept_target: None,
+            env: std::collections::BTreeMap::new(),
         };
         let mut view = View::default();
         let text = screen(&Ok(activity.clone()), &[], now, &mut view, (80, 28));

@@ -93,6 +93,7 @@ pub(crate) fn command(
     command
         .current_dir(directory)
         .args(args)
+        .envs(&operation.env)
         .env("BUILDD_TREE", tree.to_string())
         .env("BUILDD_JOBS", jobs.to_string())
         .env("BUILDD_OUT", run.out())
@@ -117,6 +118,7 @@ mod tests {
             args: args.iter().map(|argument| (*argument).to_owned()).collect(),
             rustflags: Vec::new(),
             kept_target: None,
+            env: std::collections::BTreeMap::new(),
         }
     }
 

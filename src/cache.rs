@@ -2233,6 +2233,7 @@ mod tests {
                     args: Vec::new(),
                     rustflags: Vec::new(),
                     kept_target: None,
+                    env: std::collections::BTreeMap::new(),
                 },
             );
             scheduler.restore(

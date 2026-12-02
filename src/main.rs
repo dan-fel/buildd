@@ -29,6 +29,8 @@ usage:
                            into DIR on the machine that builds: with --os,
                            the remote host, and DIR must be absolute
         --rustflags FLAGS  pass FLAGS to every rustc, as RUSTFLAGS would
+        --env KEY=VAL      pass an environment variable to Cargo or the command
+                           (repeatable; reserved buildd/Cargo controls refused)
         --rerun-all        nextest: also run test binaries that are unchanged
                            since they passed (they are skipped otherwise)
         --os OS            use any enabled host running OS (linux, macos)
@@ -182,10 +184,11 @@ fn hosts(home: &Path, args: Vec<String>) -> Result<ExitCode, String> {
 }
 
 /// The names of buildd's own options of a build.
-const OPTIONS: [&str; 9] = [
+const OPTIONS: [&str; 10] = [
     "--json",
     "--copy-to",
     "--rustflags",
+    "--env",
     "--rerun-all",
     "--os",
     "--host",
@@ -200,6 +203,7 @@ struct Options {
     json: bool,
     copy_to: Option<PathBuf>,
     rustflags: Vec<String>,
+    env: std::collections::BTreeMap<String, String>,
     rerun_all: bool,
     os: Option<String>,
     host: Option<String>,
@@ -247,6 +251,16 @@ impl Options {
                         .split_whitespace()
                         .map(str::to_owned)
                         .collect();
+                }
+                "--env" => {
+                    let pair = value(&mut taken)?;
+                    let Some((key, val)) = pair.split_once('=') else {
+                        return Err(format!("--env needs KEY=VAL, got `{pair}`"));
+                    };
+                    if key.is_empty() {
+                        return Err(format!("--env needs a non-empty variable name in `{pair}`"));
+                    }
+                    options.env.insert(key.to_owned(), val.to_owned());
                 }
                 _ => break,
             }
@@ -309,6 +323,7 @@ fn build(
             args,
             rustflags: options.rustflags,
             kept_target: options.kept_target,
+            env: options.env,
         },
         label: std::env::var("BUILDD_LABEL")
             .ok()
@@ -1324,6 +1339,7 @@ mod tests {
                 json: true,
                 copy_to: Some("/work/out".into()),
                 rustflags: vec!["-C".into(), "force-frame-pointers=yes".into()],
+                env: std::collections::BTreeMap::new(),
                 rerun_all: false,
                 os: None,
                 host: None,
@@ -1452,5 +1468,23 @@ mod tests {
             take(&["--host=local", "--copy-to=out"]).0.unwrap().copy_to,
             Some("/work/out".into())
         );
+    }
+
+    #[test]
+    fn env_option_accepts_multiple_key_value_pairs_and_rejects_malformed() {
+        let (options, rest) = take(&[
+            "--env",
+            "FOO=bar=baz",
+            "--env=EMPTY=",
+            "--os=linux",
+            "-p",
+            "app",
+        ]);
+        let options = options.unwrap();
+        assert_eq!(options.env.get("FOO").map(String::as_str), Some("bar=baz"));
+        assert_eq!(options.env.get("EMPTY").map(String::as_str), Some(""));
+        assert_eq!(rest, ["-p", "app"]);
+        assert!(take(&["--env", "NO_EQUALS"]).0.is_err());
+        assert!(take(&["--env", "=value"]).0.is_err());
     }
 }
