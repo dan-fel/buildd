@@ -1578,6 +1578,111 @@ impl<D: Distance> Scheduler<D> {
                 chosen.entry(index).or_default().push(item);
             }
         }
+        self.begin_eviction(shortage, chosen)
+    }
+
+    /// Proactively trims cold incremental caches from idle measured slots
+    /// above their fair share of the disk budget, bringing each down to its
+    /// fair share without touching compiled units, kept targets or recent
+    /// caches. Skips when an eviction is already under way, urgent or
+    /// exclusive work is active, or all concurrency slots are busy.
+    fn trim_oversized_caches(&mut self) -> Option<Effect> {
+        if self.evicting.is_some()
+            || self.capacity <= 1
+            || self.disk_budget == u64::MAX
+            || self.urgent()
+            || self
+                .jobs
+                .values()
+                .any(|job| job.exclusive && !job.cancelled())
+        {
+            return None;
+        }
+        let busy = self.slots.iter().filter(|slot| slot.busy()).count();
+        let spare = self.capacity.saturating_sub(busy);
+        if spare == 0 {
+            return None;
+        }
+        let fair_share = self.disk_budget / self.capacity as u64;
+        let threshold = (self.build_headroom / 10).clamp(1, EVICT_CUSHION);
+        let recent = SystemTime::now() - IN_USE;
+        let mut oversized = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| !slot.busy() && slot.inventory.is_some())
+            .filter_map(|(index, slot)| {
+                let used = slot.size?.saturating_sub(slot.kept);
+                let excess = used.saturating_sub(fair_share);
+                (excess >= threshold).then_some((excess, index))
+            })
+            .collect::<Vec<_>>();
+        oversized.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let mut chosen = BTreeMap::<usize, Vec<usize>>::new();
+        let mut over_fair_share = 0_u64;
+        for (excess, index) in oversized {
+            if chosen.len() >= spare {
+                break;
+            }
+            let slot = &self.slots[index];
+            let inventory = slot.inventory.as_ref().expect("filtered above");
+            let mut linked = HashMap::<usize, Vec<usize>>::new();
+            let mut remaining = HashMap::new();
+            for (file, shared) in inventory.shared.iter().enumerate() {
+                remaining.insert(file, shared.owners.len());
+                for owner in &shared.owners {
+                    linked.entry(*owner).or_default().push(file);
+                }
+            }
+            let mut caches = inventory
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, evictable)| {
+                    !evictable.kept()
+                        && matches!(evictable.kind, Kind::Cache)
+                        && slot.last_use(evictable).0 <= recent
+                })
+                .map(|(item, evictable)| (slot.last_use(evictable), item))
+                .collect::<Vec<_>>();
+            caches.sort_unstable();
+            let mut bytes = 0_u64;
+            let mut items = Vec::new();
+            for (_, item) in caches {
+                if bytes >= excess {
+                    break;
+                }
+                bytes += inventory.items[item].bytes;
+                for file in linked.get(&item).into_iter().flatten() {
+                    let owners = remaining.get_mut(file).expect("listed above");
+                    *owners -= 1;
+                    if *owners == 0 {
+                        bytes += inventory.shared[*file].bytes;
+                    }
+                }
+                items.push(item);
+            }
+            if bytes >= threshold {
+                chosen.insert(index, items);
+                over_fair_share = over_fair_share.saturating_add(excess);
+            }
+        }
+        self.begin_eviction(
+            Shortage {
+                over_budget: 0,
+                under_floor: 0,
+                over_fair_share,
+            },
+            chosen,
+        )
+    }
+
+    /// Marks the slots in `chosen` evicting and emits the removal effect.
+    fn begin_eviction(
+        &mut self,
+        shortage: Shortage,
+        chosen: BTreeMap<usize, Vec<usize>>,
+    ) -> Option<Effect> {
         if chosen.is_empty() {
             return None;
         }
@@ -1666,7 +1771,9 @@ impl<D: Distance> Scheduler<D> {
             }
             names.push(slot_name(&slot.repository, slot.index));
         }
-        self.undersized = in_use > 0;
+        if shortage.needed() > 0 {
+            self.undersized = in_use > 0;
+        }
         // A unit no slot holds any more takes nothing on disk.
         for (repository, unit) in removed_units {
             let held = self
@@ -1776,6 +1883,9 @@ impl<D: Distance> Scheduler<D> {
             }
             effects.extend(self.tell(waits));
             return effects;
+        }
+        if let Some(effect) = self.trim_oversized_caches() {
+            effects.push(effect);
         }
         let mut in_use = self.memory_in_use();
         // What the builds held for each busy slot in this pass are expected
@@ -2123,6 +2233,7 @@ impl<D: Distance> Scheduler<D> {
         let shortage = Shortage {
             over_budget: self.disk_used().saturating_sub(self.disk_budget),
             under_floor: headroom.required().saturating_sub(free),
+            over_fair_share: 0,
         };
         if let Some(slot) = self
             .slots
@@ -3435,6 +3546,7 @@ mod tests {
         Shortage {
             over_budget: bytes,
             under_floor: 0,
+            over_fair_share: 0,
         }
     }
 
@@ -4520,6 +4632,7 @@ mod tests {
         let floor = |under_floor| Shortage {
             over_budget: 0,
             under_floor,
+            over_fair_share: 0,
         };
         // Cold units (5 + 6 + 7 = 18), one recent unit (8), one kept target (50).
         scheduler.measured(
@@ -4621,6 +4734,218 @@ mod tests {
         assert_eq!(
             removed(eviction),
             [(1, vec!["debug/incremental/crate-a".into()])]
+        );
+    }
+
+    #[test]
+    fn proactive_trim_reclaims_cold_incremental_caches_above_fair_share_within_budget() {
+        let mut scheduler = scheduler(2);
+        scheduler.disk_budget = 200; // fair share = 100 per slot
+        scheduler.build_headroom = 100; // threshold = 10
+        for index in 0..2 {
+            scheduler.restore(
+                "/repo/.git".into(),
+                index,
+                Some(revision("old")),
+                SlotRecord::default(),
+            );
+        }
+        let due = scheduler.measurement_due(Instant::now() + MEASURE_QUIET);
+        assert_eq!(measures(&due), [0, 1]);
+        let old = SystemTime::now() - IN_USE - Duration::from_secs(600);
+        let fresh = SystemTime::now() - Duration::from_secs(60);
+        // Slot 0 is small (20 bytes).
+        assert!(
+            scheduler
+                .measured(
+                    SlotKey(0),
+                    Ok(Inventory {
+                        total: 20,
+                        items: vec![Evictable {
+                            paths: vec![PathBuf::from("/target/debug/deps/libsmall.rlib")],
+                            kind: Kind::Unit("debug/small".into()),
+                            written: old,
+                            freeable: 20,
+                            bytes: 20,
+                        }],
+                        shared: Vec::new(),
+                    }),
+                )
+                .iter()
+                .all(|effect| !matches!(effect, Effect::Evict(_)))
+        );
+        // Slot 1 is 150 bytes (total 170 <= budget 200), 50 above fair share 100:
+        // compiled unit (70) + recent cache (20) + two cold caches (30 + 30).
+        let effects = scheduler.measured(
+            SlotKey(1),
+            Ok(Inventory {
+                total: 150,
+                items: vec![
+                    Evictable {
+                        paths: vec![PathBuf::from("/target/debug/deps/libwarm.rlib")],
+                        kind: Kind::Unit("debug/warm".into()),
+                        written: old,
+                        freeable: 70,
+                        bytes: 70,
+                    },
+                    Evictable {
+                        paths: vec![PathBuf::from("/target/debug/incremental/recent")],
+                        kind: Kind::Cache,
+                        written: fresh,
+                        freeable: 20,
+                        bytes: 20,
+                    },
+                    Evictable {
+                        paths: vec![PathBuf::from("/target/debug/incremental/old-a")],
+                        kind: Kind::Cache,
+                        written: old,
+                        freeable: 30,
+                        bytes: 30,
+                    },
+                    Evictable {
+                        paths: vec![PathBuf::from("/target/debug/incremental/old-b")],
+                        kind: Kind::Cache,
+                        written: old + Duration::from_secs(30),
+                        freeable: 30,
+                        bytes: 30,
+                    },
+                ],
+                shared: Vec::new(),
+            }),
+        );
+        let eviction = effects
+            .iter()
+            .find(|effect| matches!(effect, Effect::Evict(_)))
+            .expect("oversized idle slot trims cold incremental caches proactively");
+        assert_eq!(
+            removed(eviction),
+            [(
+                1,
+                vec![
+                    "debug/incremental/old-a".into(),
+                    "debug/incremental/old-b".into(),
+                ]
+            )]
+        );
+        let done = scheduler.evicted(vec![(SlotKey(1), Ok(()))]);
+        assert!(
+            done.iter()
+                .all(|effect| !matches!(effect, Effect::Evict(_))),
+            "trimmed slot does not re-trigger eviction: {done:?}"
+        );
+        let [
+            EventKind::Evicted {
+                shortage,
+                freed,
+                caches,
+                units,
+                in_use,
+                ..
+            },
+        ] = reports(&done)[..]
+        else {
+            panic!("expected Evicted report: {done:?}");
+        };
+        assert_eq!(
+            *shortage,
+            Shortage {
+                over_budget: 0,
+                under_floor: 0,
+                over_fair_share: 50,
+            }
+        );
+        assert_eq!((*freed, *caches, *units, *in_use), (60, 2, 0, 0));
+        assert_eq!(scheduler.disk_used(), 20 + 90);
+    }
+
+    #[test]
+    fn proactive_trim_respects_threshold_kept_targets_and_units() {
+        let old = SystemTime::now() - IN_USE - Duration::from_secs(600);
+        // Excess below threshold (5 < 10) does not trim.
+        let mut scheduler = scheduler(2);
+        scheduler.disk_budget = 200; // fair share = 100
+        scheduler.build_headroom = 100; // threshold = 10
+        scheduler.restore("/repo/.git".into(), 0, None, SlotRecord::default());
+        scheduler.measurement_due(Instant::now() + MEASURE_QUIET);
+        let effects = scheduler.measured(
+            SlotKey(0),
+            Ok(Inventory {
+                total: 105,
+                items: vec![Evictable {
+                    paths: vec![PathBuf::from("/target/debug/incremental/small-excess")],
+                    kind: Kind::Cache,
+                    written: old,
+                    freeable: 105,
+                    bytes: 105,
+                }],
+                shared: Vec::new(),
+            }),
+        );
+        assert!(
+            effects
+                .iter()
+                .all(|effect| !matches!(effect, Effect::Evict(_))),
+            "tiny excess below threshold should not trim"
+        );
+
+        // Kept target does not push non-kept size above fair share, and
+        // compiled units alone never trigger proactive trim.
+        let mut scheduler = super::tests::scheduler(2);
+        scheduler.disk_budget = 200; // fair share = 100
+        scheduler.build_headroom = 100; // threshold = 10
+        scheduler.restore("/repo/.git".into(), 0, None, SlotRecord::default());
+        scheduler.restore("/repo/.git".into(), 1, None, SlotRecord::default());
+        scheduler.measurement_due(Instant::now() + MEASURE_QUIET);
+        let kept_effects = scheduler.measured(
+            SlotKey(0),
+            Ok(Inventory {
+                total: 140,
+                items: vec![
+                    Evictable {
+                        paths: vec![PathBuf::from("/target/.kept/release")],
+                        kind: Kind::Unit(kept_unit("release")),
+                        written: old,
+                        freeable: 100,
+                        bytes: 100,
+                    },
+                    Evictable {
+                        paths: vec![PathBuf::from("/target/debug/incremental/ok")],
+                        kind: Kind::Cache,
+                        written: old,
+                        freeable: 40,
+                        bytes: 40,
+                    },
+                ],
+                shared: Vec::new(),
+            }),
+        );
+        assert!(
+            kept_effects
+                .iter()
+                .all(|effect| !matches!(effect, Effect::Evict(_))),
+            "kept targets are excluded from fair-share excess"
+        );
+        // Total non-kept disk is 40 + 150 = 190 <= 200 (within budget), so
+        // slot 1 is above fair share (100) with only compiled units.
+        let units_only_effects = scheduler.measured(
+            SlotKey(1),
+            Ok(Inventory {
+                total: 150,
+                items: vec![Evictable {
+                    paths: vec![PathBuf::from("/target/debug/deps/libbig.rlib")],
+                    kind: Kind::Unit("debug/big".into()),
+                    written: old,
+                    freeable: 150,
+                    bytes: 150,
+                }],
+                shared: Vec::new(),
+            }),
+        );
+        assert!(
+            units_only_effects
+                .iter()
+                .all(|effect| !matches!(effect, Effect::Evict(_))),
+            "compiled units are never trimmed proactively"
         );
     }
 
@@ -4729,6 +5054,7 @@ mod tests {
         let floor = |under_floor| Shortage {
             over_budget: 0,
             under_floor,
+            over_fair_share: 0,
         };
         let eviction = scheduler.evict(floor(10), None).unwrap();
         assert_eq!(removed(&eviction), [(0, vec![unit.clone()])]);
@@ -6118,6 +6444,7 @@ mod tests {
             let shortage = Shortage {
                 over_budget: 100,
                 under_floor: if external { 20 } else { 110 },
+                over_fair_share: 0,
             };
             let eviction = scheduler.evict(shortage, None).unwrap();
             assert_eq!(removed(&eviction), [(0, units[..2].to_vec())]);

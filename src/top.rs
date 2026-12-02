@@ -971,10 +971,15 @@ fn describe(kind: &EventKind) -> Option<(String, Style)> {
 
 /// What an eviction covered, briefly.
 fn shortage_text(shortage: Shortage) -> String {
-    match (shortage.over_budget, shortage.under_floor) {
-        (0, under) => format!("{} short of free-space reservations", gib(under)),
-        (over, 0) => format!("{} over budget", gib(over)),
-        (over, under) => format!(
+    match (
+        shortage.over_budget,
+        shortage.under_floor,
+        shortage.over_fair_share,
+    ) {
+        (0, 0, over_share) => format!("{} over fair slot share", gib(over_share)),
+        (0, under, _) => format!("{} short of free-space reservations", gib(under)),
+        (over, 0, _) => format!("{} over budget", gib(over)),
+        (over, under, _) => format!(
             "{} over budget, {} short of free-space reservations",
             gib(over),
             gib(under)
@@ -1221,6 +1226,7 @@ mod tests {
                         shortage: Shortage {
                             over_budget: 3 << 29,
                             under_floor: 0,
+                            over_fair_share: 0,
                         },
                         freed: 2 << 30,
                         caches: 4,
@@ -1531,5 +1537,17 @@ mod tests {
             (80, 24),
         );
         assert!(text.contains("buildd: lost the daemon"), "{text}");
+    }
+
+    #[test]
+    fn shortage_text_describes_fair_share_trimming() {
+        assert_eq!(
+            shortage_text(Shortage {
+                over_budget: 0,
+                under_floor: 0,
+                over_fair_share: 2 << 30,
+            }),
+            "2.0 GiB over fair slot share"
+        );
     }
 }

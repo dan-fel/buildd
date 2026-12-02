@@ -1357,12 +1357,17 @@ pub enum Answer {
 }
 
 /// How far build disk is from its limits, in bytes: the slots' targets
-/// over their budget, and free disk under its floor.
+/// over their budget, free disk under its floor, or idle oversized slots
+/// trimmed back toward their fair share.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Shortage {
     pub over_budget: u64,
     /// Shortfall against the volume floor plus build output reservations.
     pub under_floor: u64,
+    /// Excess above a host's fair per-slot disk share, for proactive
+    /// idle-slot incremental cache trimming.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub over_fair_share: u64,
 }
 
 impl Shortage {
