@@ -31,6 +31,17 @@ impl Revision {
     }
 }
 
+impl std::str::FromStr for Revision {
+    type Err = String;
+
+    fn from_str(id: &str) -> Result<Self, Self::Err> {
+        if !matches!(id.len(), 40 | 64) || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("expected a full Git tree object ID".into());
+        }
+        Ok(Self(id.to_ascii_lowercase()))
+    }
+}
+
 impl fmt::Display for Revision {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
@@ -111,6 +122,18 @@ pub(crate) fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 impl Source {
+    pub(crate) fn verify_tree(&self, tree: &Revision) -> Result<Revision, String> {
+        // Wire input may not have passed through the CLI parser.
+        let id: Revision = tree.0.parse()?;
+        let mut verify = git::command(&self.repository);
+        verify.args(["rev-parse", "--verify", &format!("{id}^{{tree}}")]);
+        // Git also peels commits and tags. Only accept the tree itself.
+        if git::run(verify)?.trim() != id.0 {
+            return Err(format!("{id} is not a tree object"));
+        }
+        Ok(id)
+    }
+
     /// Writes the worktree's current content as a tree into the repository.
     ///
     /// It builds the tree in a private copy of the worktree's index, under
@@ -207,6 +230,24 @@ pub(crate) mod tests {
         git(&directory.0, &["add", "--all"]);
         git(&directory.0, &["commit", "-q", "-m", "first"]);
         directory
+    }
+
+    #[test]
+    fn only_a_full_tree_id_in_this_repository_is_accepted() {
+        let repo = repository();
+        let source = resolve(&repo.0).unwrap();
+        let id = |spec| Revision::of_tree(&git(&repo.0, &["rev-parse", spec]));
+        let tree = id("HEAD^{tree}");
+        assert_eq!(source.verify_tree(&tree).unwrap(), tree);
+        for invalid in [
+            id("HEAD"),
+            id("HEAD:a.txt"),
+            Revision("0".repeat(40)),
+            Revision(tree.short().into()),
+            Revision("HEAD^{tree}".into()),
+        ] {
+            assert!(source.verify_tree(&invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

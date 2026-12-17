@@ -450,6 +450,7 @@ mod tests {
     fn request() -> BuildRequest {
         BuildRequest {
             directory: "/a".into(),
+            tree: None,
             operation: Operation {
                 command: Command::Check,
                 args: Vec::new(),

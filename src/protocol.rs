@@ -26,20 +26,26 @@ pub enum Request {
         host: Option<String>,
         operation: crate::cache::Operation,
     },
-    /// Build the current content of the worktree holding `directory`.
+    /// Build a tree from the worktree holding `directory`.
     // Older daemons ignore unknown fields. Version these requests so they
-    // reject exclusive or urgent work and kept targets instead of silently
+    // reject explicit trees, exclusive or urgent work and kept targets instead of silently
     // running them as ordinary builds.
     #[serde(
-        rename = "schedule_v3",
+        rename = "schedule_v4",
+        alias = "schedule_v3",
         alias = "schedule_v2",
         alias = "schedule",
         alias = "build"
     )]
     Build(BuildRequest),
-    /// Explain placement for this worktree's current content without
+    /// Explain placement for the requested tree without
     /// submitting, reserving capacity, or transferring its source.
-    #[serde(rename = "plan_v3", alias = "plan_v2", alias = "plan")]
+    #[serde(
+        rename = "plan_v4",
+        alias = "plan_v3",
+        alias = "plan_v2",
+        alias = "plan"
+    )]
     Plan(BuildRequest),
     /// A remote host's forecast. The tree need not have been pushed yet;
     /// source comparisons that cannot be made remain unknown.
@@ -293,12 +299,15 @@ pub struct MixedOutcome {
     pub failed: u64,
 }
 
-/// A build of a worktree's current content.
+/// A build from a worktree or an existing tree.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct BuildRequest {
     /// A directory inside a git worktree. Cargo runs in the same directory
     /// of the snapshot.
     pub directory: PathBuf,
+    /// Use this exact tree from the repository instead of snapshotting files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<Revision>,
     pub operation: Operation,
     /// Who asks, for people watching: an agent's or a task's name. The
     /// worktree's folder name when absent.
@@ -1454,6 +1463,7 @@ mod tests {
     fn requests_and_messages_are_tagged_json_lines() {
         let request = Request::Build(BuildRequest {
             directory: "/work".into(),
+            tree: None,
             operation: Operation {
                 command: Command::Check,
                 args: vec!["-p".into(), "a".into()],
@@ -1473,12 +1483,12 @@ mod tests {
         let text = serde_json::to_string(&request).unwrap();
         assert_eq!(
             text,
-            r#"{"type":"schedule_v3","directory":"/work","operation":{"command":"check","args":["-p","a"]}}"#
+            r#"{"type":"schedule_v4","directory":"/work","operation":{"command":"check","args":["-p","a"]}}"#
         );
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
-        for older in ["schedule_v2", "schedule"] {
+        for older in ["schedule_v3", "schedule_v2", "schedule"] {
             assert_eq!(
-                serde_json::from_str::<Request>(&text.replace("schedule_v3", older)).unwrap(),
+                serde_json::from_str::<Request>(&text.replace("schedule_v4", older)).unwrap(),
                 request
             );
         }

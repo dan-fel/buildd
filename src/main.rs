@@ -22,6 +22,7 @@ usage:
       runs `cargo nextest run` (installed separately): the tests `test`
       compiles, each in its own process, test_jobs at a time.
       Options, before Cargo's arguments:
+        --tree OID         use an existing Git tree by full object ID
         --json             print every message from the daemon as a line of
                            JSON on standard output instead
         --copy-to DIR      after a successful build, copy the executables
@@ -44,7 +45,7 @@ usage:
                            daemon's priority, not below it
       Without a constraint, use an enabled host with available capacity.
       Artifact exports without a host or OS constraint build locally.
-  buildd run [--json] [--copy-to DIR] [--os OS] [--host NAME] [--exclusive] [--urgent]
+  buildd run [--tree OID] [--json] [--copy-to DIR] [--os OS] [--host NAME] [--exclusive] [--urgent]
              [--keep-target NAME] -- COMMAND [ARGS...]
       Run COMMAND, not Cargo, on the same snapshot of this worktree a build
       would compile, in a build slot, queued and cancelled like builds, and
@@ -184,10 +185,11 @@ fn hosts(home: &Path, args: Vec<String>) -> Result<ExitCode, String> {
 }
 
 /// The names of buildd's own options of a build.
-const OPTIONS: [&str; 10] = [
+const OPTIONS: &[&str] = &[
     "--json",
     "--copy-to",
     "--rustflags",
+    "--tree",
     "--env",
     "--rerun-all",
     "--os",
@@ -200,6 +202,7 @@ const OPTIONS: [&str; 10] = [
 /// buildd's own options of a build, which come before Cargo's arguments.
 #[derive(Debug, Default, PartialEq)]
 struct Options {
+    tree: Option<buildd::snapshot::Revision>,
     json: bool,
     copy_to: Option<PathBuf>,
     rustflags: Vec<String>,
@@ -252,6 +255,7 @@ impl Options {
                         .map(str::to_owned)
                         .collect();
                 }
+                "--tree" => options.tree = Some(value(&mut taken)?.parse()?),
                 "--env" => {
                     let pair = value(&mut taken)?;
                     let Some((key, val)) = pair.split_once('=') else {
@@ -317,6 +321,7 @@ fn build(
         args = run_arguments(&options, args)?;
     }
     let request = BuildRequest {
+        tree: options.tree,
         directory,
         operation: Operation {
             command,
@@ -1336,6 +1341,7 @@ mod tests {
         assert_eq!(
             options.unwrap(),
             Options {
+                tree: None,
                 json: true,
                 copy_to: Some("/work/out".into()),
                 rustflags: vec!["-C".into(), "force-frame-pointers=yes".into()],

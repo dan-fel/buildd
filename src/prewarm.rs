@@ -145,6 +145,7 @@ fn submit(
     let operation = prewarm_operation(build)?;
     let request = BuildRequest {
         directory: worktree.to_owned(),
+        tree: None,
         operation,
         label: Some(format!("prewarm {}", prewarm.branch)),
         copy_to: None,

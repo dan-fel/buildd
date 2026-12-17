@@ -577,7 +577,10 @@ impl Connection {
             copy_destination(directory)?;
         }
         let source = snapshot::resolve(&request.directory)?;
-        let revision = source.snapshot(&self.home.join("tmp"))?;
+        let revision = match &request.tree {
+            Some(tree) => source.verify_tree(tree)?,
+            None => source.snapshot(&self.home.join("tmp"))?,
+        };
         Ok((source, revision))
     }
 

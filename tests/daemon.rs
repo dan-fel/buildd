@@ -5,6 +5,46 @@ mod planning_end_to_end {
     use super::*;
 
     #[test]
+    fn explicit_trees_ignore_broken_worktree_and_reuse_the_slot() {
+        let daemon = Daemon::start(1);
+        let repo = crate_repository(None);
+        let file = repo.0.join("src/lib.rs");
+        let committed = git(&repo.0, &["rev-parse", "HEAD^{tree}"]);
+        std::fs::write(&file, "pub fn answer() -> u32 { 7 }\n").unwrap();
+        git(&repo.0, &["add", "src/lib.rs"]);
+        let unattached = git(&repo.0, &["write-tree"]);
+        git(&repo.0, &["restore", "--staged", "src/lib.rs"]);
+        std::fs::write(&file, "pub fn broken(").unwrap();
+
+        for tree in [committed.trim(), unattached.trim()] {
+            let output = Process::new(env!("CARGO_BIN_EXE_buildd"))
+                .args(["check", "--tree", tree, "--json"])
+                .current_dir(&repo.0)
+                .env("BUILDD_HOME", &daemon.home.0)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let last: Message = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+            assert!(
+                matches!(last, Message::Finished { revision, outcome, .. }
+                if revision.to_string() == tree && outcome.success()),
+                "{stdout}"
+            );
+
+            let mut input = request(&repo.0, Command::Check, &[]);
+            input.tree = Some(tree.parse().unwrap());
+            let plan = client::plan(daemon.connect(), input).unwrap();
+            assert_eq!(plan.revision.to_string(), tree);
+            let slot = &plan.hosts[0].forecast.as_ref().unwrap().slots[0];
+            assert!(!slot.new && slot.exact_history);
+        }
+        assert_eq!(daemon.status().slots.len(), 1);
+        assert_eq!(git(&repo.0, &["write-tree"]), committed);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "pub fn broken(");
+    }
+
+    #[test]
     fn exact_worktree_plans_leave_the_index_queue_and_slots_untouched() {
         let daemon = Daemon::start(1);
         let repository = crate_repository(None);
@@ -1299,6 +1339,7 @@ impl Drop for Daemon {
 fn request(directory: &Path, command: Command, args: &[&str]) -> BuildRequest {
     BuildRequest {
         directory: directory.to_owned(),
+        tree: None,
         operation: Operation {
             command,
             args: args.iter().map(|argument| (*argument).to_owned()).collect(),
