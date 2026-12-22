@@ -1990,19 +1990,15 @@ fn log_eviction(kind: &EventKind, budget: u64, floor: u64) {
     else {
         panic!("only evictions are logged as evictions");
     };
-    let why = match (
-        shortage.over_budget,
-        shortage.under_floor,
-        shortage.over_fair_share,
-    ) {
-        (0, 0, over_share) => format!("{} over fair slot share", gib(over_share)),
-        (0, under, _) => format!(
+    let why = match (shortage.over_budget, shortage.under_floor) {
+        (0, 0) => "kept targets long unused".into(),
+        (0, under) => format!(
             "{} short of free-space reservations (floor {})",
             gib(under),
             gib(floor)
         ),
-        (over, 0, _) => format!("{} over the budget of {}", gib(over), gib(budget)),
-        (over, under, _) => format!(
+        (over, 0) => format!("{} over the budget of {}", gib(over), gib(budget)),
+        (over, under) => format!(
             "{} over the budget of {} and {} short of free-space reservations (floor {})",
             gib(over),
             gib(budget),

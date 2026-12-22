@@ -100,14 +100,16 @@ Cargo it starts gets a fresh target that goes with the run, or with
 other trees built in the slot never touch them. Such a run returns to the
 slot that keeps its target and waits for it while it is busy. Kept targets
 come on top of `disk_gib`: eviction gives one up whole, and only to keep the
-volume's free-disk floor, after everything else.
+volume's free-disk floor, after everything else. One no run has used for
+`kept_unused_days` (7) is deleted, short of disk or not.
 
 A `[[prewarm]]` entry in `config.toml` builds each new commit of a branch as
 optional work, which runs only while the host has no other work: any build
 someone asks for stops it, and it continues from what it compiled once the
 host is idle again. A run into a kept target there keeps that target at the
 branch's latest commit, so a release of that commit finds nothing left to
-compile:
+compile. A branch that has not moved for a day is built again, which keeps its
+kept targets in use:
 
 ```toml
 [[prewarm]]

@@ -557,7 +557,6 @@ mod tests {
                     shortage: Shortage {
                         over_budget: 0,
                         under_floor: 1 << 20,
-                        over_fair_share: 0,
                     },
                     freed: 10 << 20,
                     caches: 1,
@@ -573,7 +572,6 @@ mod tests {
                     shortage: Shortage {
                         over_budget: 1 << 30,
                         under_floor: 0,
-                        over_fair_share: 0,
                     },
                     freed: 2 << 30,
                     caches: 0,

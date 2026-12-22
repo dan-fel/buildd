@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! every minute, for each [[prewarm]] branch:
-//!   commit moved? ──yes──▶ $BUILDD_HOME/prewarm/<project>, a worktree of the
+//!   commit moved,
+//!   or a day passed? ─yes─▶ $BUILDD_HOME/prewarm/<project>, a worktree of the
 //!                          repository, checked out at the new commit
 //!                            └─▶ each configured build submitted to this
 //!                                daemon as optional work
@@ -14,12 +15,15 @@
 //! compiled once the host is idle again. A newer commit's builds replace
 //! queued older ones, as for any worktree. A run into a kept target keeps
 //! that target at the branch's latest commit, so a later run of the same
-//! commit into it, such as a release, finds nothing to compile.
+//! commit into it, such as a release, finds nothing to compile. The daily
+//! build of a commit that did not move compiles nothing while its caches
+//! last; it tells the host, which knows nothing of this configuration, that
+//! the kept target is still used, and makes good a build that failed.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::config::{Prewarm, prewarm_operation};
 use crate::git;
@@ -28,6 +32,24 @@ use crate::protocol::{BuildRequest, Message};
 
 /// How often branches are looked at.
 const POLL: Duration = Duration::from_secs(60);
+/// How long after its latest builds a branch that did not move is built
+/// again: well within the days hosts keep an unused kept target.
+const REFRESH: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The commit of a branch last built, and when its builds were submitted,
+/// on the clock that goes on while the machine sleeps.
+#[derive(Clone, Debug)]
+struct Built {
+    commit: String,
+    at: SystemTime,
+}
+
+impl Built {
+    fn current(&self, commit: &str) -> bool {
+        // A clock set back since makes the age unknown: build once more.
+        self.commit == commit && self.at.elapsed().is_ok_and(|age| age < REFRESH)
+    }
+}
 
 /// One in-flight prewarm submission. Shutting its socket down withdraws the
 /// obsolete request (and any remote `buildd serve` session waiting on it)
@@ -53,15 +75,15 @@ pub(crate) fn spawn(home: &Path, prewarms: Vec<Prewarm>) {
     let spawned = std::thread::Builder::new()
         .name("buildd-prewarm".into())
         .spawn(move || {
-            let mut seen = vec![None; prewarms.len()];
+            let mut seen = vec![None::<Built>; prewarms.len()];
             let mut active = prewarms
                 .iter()
                 .map(|prewarm| (0..prewarm.builds.len()).map(|_| None).collect::<Vec<_>>())
                 .collect::<Vec<_>>();
             loop {
                 for ((prewarm, seen), active) in prewarms.iter().zip(&mut seen).zip(&mut active) {
-                    match follow(&home, prewarm, seen.as_deref(), active) {
-                        Ok(commit) => *seen = Some(commit),
+                    match follow(&home, prewarm, seen.as_ref(), active) {
+                        Ok(built) => *seen = Some(built),
                         Err(error) => log!("prewarm of {}: {error}", prewarm.branch),
                     }
                 }
@@ -73,20 +95,21 @@ pub(crate) fn spawn(home: &Path, prewarms: Vec<Prewarm>) {
     }
 }
 
-/// Builds `prewarm`'s branch if it moved from `seen`; returns its commit.
+/// Builds `prewarm`'s branch if it moved from `seen` or was built long ago;
+/// returns what is built now.
 fn follow(
     home: &Path,
     prewarm: &Prewarm,
-    seen: Option<&str>,
+    seen: Option<&Built>,
     active: &mut [Option<ActiveBuild>],
-) -> Result<String, String> {
+) -> Result<Built, String> {
     let mut resolve = git::command(&prewarm.repository);
     resolve
         .args(["rev-parse", "--verify", "--quiet"])
         .arg(format!("refs/heads/{}^{{commit}}", prewarm.branch));
     let commit = git::run(resolve)?.trim().to_owned();
-    if seen == Some(commit.as_str()) {
-        return Ok(commit);
+    if let Some(built) = seen.filter(|built| built.current(&commit)) {
+        return Ok(built.clone());
     }
     let source = crate::snapshot::resolve(&prewarm.repository)?;
     let worktree = home
@@ -94,8 +117,13 @@ fn follow(
         .join(crate::slot::project_name(&source.repository));
     check_out(&prewarm.repository, &worktree, &commit)?;
     log!(
-        "prewarm: {} moved to {}; building it",
+        "prewarm: {} {} {}; building it",
         prewarm.branch,
+        if seen.is_some_and(|built| built.commit == commit) {
+            "is still at"
+        } else {
+            "moved to"
+        },
         &commit[..commit.len().min(10)]
     );
     for (build, slot) in prewarm.builds.iter().zip(active.iter_mut()) {
@@ -104,7 +132,10 @@ fn follow(
         }
         *slot = Some(submit(home, prewarm, &worktree, build)?);
     }
-    Ok(commit)
+    Ok(Built {
+        commit,
+        at: SystemTime::now(),
+    })
 }
 
 /// Puts `worktree`, a worktree of `repository`, at `commit` with nothing
@@ -231,7 +262,7 @@ mod tests {
         git(&repository.0, &["commit", "-q", "-m", "second"]);
 
         let second = follow(&home.0, &prewarm, Some(&first), &mut active).unwrap();
-        assert_ne!(first, second);
+        assert_ne!(first.commit, second.commit);
         let mut byte = [0_u8; 1];
         assert_eq!(
             first_reader.read(&mut byte).unwrap(),
@@ -243,6 +274,18 @@ mod tests {
         line.clear();
         second_reader.read_line(&mut line).unwrap();
         assert!(line.contains("\"optional\":true"), "{line}");
+
+        // The same commit is built again only once its builds are old.
+        let same = follow(&home.0, &prewarm, Some(&second), &mut active).unwrap();
+        assert_eq!(same.at, second.at, "nothing was submitted");
+        let old = Built {
+            at: second.at - REFRESH,
+            ..second
+        };
+        let again = follow(&home.0, &prewarm, Some(&old), &mut active).unwrap();
+        assert_eq!(again.commit, old.commit);
+        assert!(again.at > old.at);
+        let (_third, _) = listener.accept().unwrap();
         if let Some(build) = active.pop().flatten() {
             build.supersede();
         }

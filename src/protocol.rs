@@ -1327,7 +1327,8 @@ pub enum EventKind {
         skipped: Vec<SkippedHost>,
     },
     /// Idle `slots` gave up what builds used longest ago to cover
-    /// `shortage`: `caches` incremental caches, `units` compiled units and
+    /// `shortage`, or without one kept targets no run had used for long:
+    /// `caches` incremental caches, `units` compiled units and
     /// `test_files` directories tests left, `in_use` of them used in the last
     /// ten minutes, freeing at least `freed` bytes.
     Evicted {
@@ -1366,17 +1367,13 @@ pub enum Answer {
 }
 
 /// How far build disk is from its limits, in bytes: the slots' targets
-/// over their budget, free disk under its floor, or idle oversized slots
-/// trimmed back toward their fair share.
+/// over their budget, or free disk under its floor. Neither when kept
+/// targets went because no run had used them for long.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Shortage {
     pub over_budget: u64,
     /// Shortfall against the volume floor plus build output reservations.
     pub under_floor: u64,
-    /// Excess above a host's fair per-slot disk share, for proactive
-    /// idle-slot incremental cache trimming.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub over_fair_share: u64,
 }
 
 impl Shortage {

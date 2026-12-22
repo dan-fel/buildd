@@ -20,8 +20,11 @@ pub struct Config {
     /// slots are measured. Eviction restores it while builds go on starting;
     /// they wait for it only when nothing idle can be given up. Kept
     /// targets, which runs keep between them on purpose, come on top: they
-    /// are given up only to keep `min_free`.
+    /// are given up only to keep `min_free`, or once unused for
+    /// `kept_unused`.
     pub disk: u64,
+    /// How long a kept target stays without a run using it.
+    pub kept_unused: std::time::Duration,
     /// Disk the volume holding the home keeps free, in bytes. A build starts
     /// only while this, what running builds reserve and what it is expected
     /// to add stay free. Breaching it stops running builds before their idle
@@ -111,6 +114,7 @@ struct File {
     jobs: Option<usize>,
     test_jobs: Option<usize>,
     disk_gib: Option<f64>,
+    kept_unused_days: Option<u32>,
     min_free_gib: Option<f64>,
     build_headroom_gib: Option<f64>,
     disk_wait_secs: Option<u64>,
@@ -124,6 +128,7 @@ struct File {
     prewarm: Vec<Prewarm>,
 }
 
+const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 /// 2^64 bytes is exactly representable as f64, unlike u64::MAX.
 const MAX_GIB: f64 = 18_446_744_073_709_551_616.0 / GIB;
@@ -131,7 +136,7 @@ const MAX_GIB: f64 = 18_446_744_073_709_551_616.0 / GIB;
 impl Config {
     /// Reads `config.toml` in `home`. Absent settings take their defaults:
     /// two slots, one job per available CPU, half of them for a build's
-    /// tests, 20 GiB of build disk per slot, 15 GiB of free disk, 10 GiB of
+    /// tests, 20 GiB of build disk per slot, a week for unused kept targets, 15 GiB of free disk, 10 GiB of
     /// output growth for a build without history, two minutes of waiting
     /// for disk nothing will free, the machine's memory less 6 GiB for
     /// builds, and builds at [`Priority::Low`].
@@ -187,6 +192,13 @@ impl Config {
                 path.display()
             ));
         }
+        let kept_unused_days = file.kept_unused_days.unwrap_or(7);
+        if kept_unused_days == 0 {
+            return Err(format!(
+                "{}: kept_unused_days must be at least 1",
+                path.display()
+            ));
+        }
         let jobs = file.jobs.unwrap_or_else(|| {
             std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
         });
@@ -200,6 +212,7 @@ impl Config {
                 reason = "a positive, finite number of GiB rounds to bytes"
             )]
             disk: (disk_gib * GIB).round() as u64,
+            kept_unused: DAY * kept_unused_days,
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
@@ -409,6 +422,7 @@ mod tests {
             jobs: 6,
             test_jobs: 3,
             disk: 1 << 29,
+            kept_unused: DAY * 7,
             min_free: 0,
             build_headroom: 10 << 30,
             disk_wait: std::time::Duration::from_secs(120),
@@ -419,6 +433,10 @@ mod tests {
             prewarm: Vec::new(),
         };
         assert_eq!(Config::load(&home.0).unwrap(), expected);
+        write("kept_unused_days = 30\n");
+        assert_eq!(Config::load(&home.0).unwrap().kept_unused, DAY * 30);
+        write("kept_unused_days = 0\n");
+        assert!(Config::load(&home.0).is_err());
         write("priority = \"normal\"\n");
         assert_eq!(Config::load(&home.0).unwrap().priority, Priority::Normal);
         write("priority = \"idle\"\n");

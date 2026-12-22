@@ -2217,6 +2217,7 @@ mod tests {
                 unmeasured_memory: None,
                 priority: crate::config::Priority::Low,
                 disk: u64::MAX,
+                kept_unused: Duration::from_secs(7 * 24 * 60 * 60),
                 min_free: 0,
                 build_headroom: 0,
                 disk_wait: Duration::from_secs(120),
