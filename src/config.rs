@@ -52,6 +52,19 @@ pub struct Config {
     pub remotes: Vec<Remote>,
     /// Branches whose new commits are built before anyone asks.
     pub prewarm: Vec<Prewarm>,
+    /// Where slots keep incremental caches instead of their targets.
+    pub incremental: Option<IncrementalMemory>,
+}
+
+/// A directory in memory, such as one in `/dev/shm`, for the incremental
+/// caches of all slots: they are most of what builds write, and losing them
+/// costs only time.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IncrementalMemory {
+    pub dir: PathBuf,
+    /// What the caches may keep between builds, in bytes, on top of
+    /// [`Config::memory`]. Idle slots give up those written longest ago.
+    pub limit: u64,
 }
 
 /// How a host's builds share its processors and disk with the people using
@@ -120,6 +133,8 @@ struct File {
     disk_wait_secs: Option<u64>,
     memory_gib: Option<f64>,
     unmeasured_memory_gib: Option<f64>,
+    incremental_dir: Option<PathBuf>,
+    incremental_gib: Option<f64>,
     #[serde(default)]
     priority: Priority,
     #[serde(default)]
@@ -202,6 +217,27 @@ impl Config {
         let jobs = file.jobs.unwrap_or_else(|| {
             std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
         });
+        let incremental = match (file.incremental_dir, file.incremental_gib) {
+            (None, None) => None,
+            (Some(dir), Some(gib))
+                if dir.is_absolute() && gib.is_finite() && (0.5 / GIB..MAX_GIB).contains(&gib) =>
+            {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "a positive, finite number of GiB rounds to bytes"
+                )]
+                let limit = (gib * GIB).round() as u64;
+                Some(IncrementalMemory { dir, limit })
+            }
+            _ => {
+                return Err(format!(
+                    "{}: incremental_dir, an absolute path, and incremental_gib, finite and \
+                     positive, go together",
+                    path.display()
+                ));
+            }
+        };
         let config = Self {
             slots,
             jobs,
@@ -243,6 +279,7 @@ impl Config {
             priority: file.priority,
             remotes: file.remote,
             prewarm: file.prewarm,
+            incremental,
         };
         if config.slots == 0 || config.jobs == 0 {
             return Err(format!(
@@ -431,8 +468,26 @@ mod tests {
             priority: Priority::Low,
             remotes: Vec::new(),
             prewarm: Vec::new(),
+            incremental: None,
         };
         assert_eq!(Config::load(&home.0).unwrap(), expected);
+        write("incremental_dir = \"/dev/shm/buildd\"\nincremental_gib = 2\n");
+        assert_eq!(
+            Config::load(&home.0).unwrap().incremental,
+            Some(IncrementalMemory {
+                dir: "/dev/shm/buildd".into(),
+                limit: 2 << 30
+            })
+        );
+        for refused in [
+            "incremental_gib = 2\n",
+            "incremental_dir = \"/dev/shm/buildd\"\n",
+            "incremental_dir = \"shm\"\nincremental_gib = 2\n",
+            "incremental_dir = \"/dev/shm/buildd\"\nincremental_gib = 0\n",
+        ] {
+            write(refused);
+            assert!(Config::load(&home.0).is_err(), "{refused}");
+        }
         write("kept_unused_days = 30\n");
         assert_eq!(Config::load(&home.0).unwrap().kept_unused, DAY * 30);
         write("kept_unused_days = 0\n");

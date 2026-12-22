@@ -26,6 +26,7 @@ mod distance;
 mod facts;
 mod failures;
 mod git;
+mod incremental;
 pub mod log;
 mod memory;
 mod passed;

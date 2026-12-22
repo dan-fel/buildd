@@ -419,6 +419,8 @@ impl Scan {
                     is_profile |= matches!(kind, "deps" | ".fingerprint" | "incremental");
                     kinds.push((child, metadata, kind == "incremental"));
                 }
+                // Kept in memory: no part of the target, and no disk.
+                Ok(metadata) if kind == "incremental" && metadata.is_symlink() => {}
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     // Never discover a profile or an artifact through a link.
                     if self.wanted_kind(path, kind == "incremental") {
@@ -2223,6 +2225,7 @@ mod tests {
                 disk_wait: Duration::from_secs(120),
                 remotes: Vec::new(),
                 prewarm: Vec::new(),
+                incremental: None,
             };
             let mut scheduler = Scheduler::new(&config, EqualDistance);
             scheduler.observe_disk(Some(u64::MAX));
@@ -2813,7 +2816,7 @@ mod tests {
         for native in &native.items {
             let scope = match &native.kind {
                 slot::Kind::Unit(unit) => Scope::Unit(unit.clone()),
-                slot::Kind::Cache => Scope::Incremental(
+                slot::Kind::Cache | slot::Kind::MemoryCache(_) => Scope::Incremental(
                     native.paths[0]
                         .strip_prefix(&fixture.target)
                         .unwrap()

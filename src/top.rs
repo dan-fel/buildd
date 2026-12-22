@@ -972,6 +972,10 @@ fn describe(kind: &EventKind) -> Option<(String, Style)> {
 /// What an eviction covered, briefly.
 fn shortage_text(shortage: Shortage) -> String {
     match (shortage.over_budget, shortage.under_floor) {
+        (0, 0) if shortage.over_memory > 0 => format!(
+            "{} over the memory for incremental caches",
+            gib(shortage.over_memory)
+        ),
         (0, 0) => "kept targets long unused".into(),
         (0, under) => format!("{} short of free-space reservations", gib(under)),
         (over, 0) => format!("{} over budget", gib(over)),
@@ -1224,6 +1228,7 @@ mod tests {
                         shortage: Shortage {
                             over_budget: 3 << 29,
                             under_floor: 0,
+                            over_memory: 0,
                         },
                         freed: 2 << 30,
                         caches: 4,
@@ -1544,6 +1549,7 @@ mod tests {
             shortage_text(Shortage {
                 over_budget: 0,
                 under_floor: 0,
+                over_memory: 0,
             }),
             "kept targets long unused"
         );

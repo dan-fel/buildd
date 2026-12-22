@@ -366,6 +366,17 @@ impl Inventory {
             .sum()
     }
 
+    /// What its incremental caches take in memory.
+    pub(crate) fn in_memory(&self) -> u64 {
+        self.items
+            .iter()
+            .map(|item| match item.kind {
+                Kind::MemoryCache(bytes) => bytes,
+                Kind::Cache | Kind::Unit(_) | Kind::TestFiles => 0,
+            })
+            .sum()
+    }
+
     /// Forget removed items and update the remaining inventory without
     /// walking the target again. Returns the items and bytes freed on disk;
     /// dropping the last target link also reduces `total` when an external
@@ -490,6 +501,9 @@ pub(crate) enum Kind {
     /// One compilation unit's incremental cache: removing it makes the
     /// unit's next compilation start from scratch.
     Cache,
+    /// One compilation unit's incremental cache kept in memory, and the
+    /// bytes it takes there: no part of the target's disk.
+    MemoryCache(u64),
     /// One compiled unit's files, by [`unit_key`]: a build that needs the
     /// unit compiles it again.
     Unit(String),
@@ -616,7 +630,7 @@ fn real_directory(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
-fn profile_directories(target: &Path) -> Result<Vec<(PathBuf, String)>, String> {
+pub(crate) fn profile_directories(target: &Path) -> Result<Vec<(PathBuf, String)>, String> {
     if !real_directory(target) {
         return Err(format!(
             "{} is not a real target directory",
@@ -851,6 +865,11 @@ fn disk_usage(path: &Path, items: &[Evictable]) -> Result<DiskUsage, String> {
     Ok(usage)
 }
 
+/// The space everything under `path` takes, every file counted once.
+pub(crate) fn disk_total(path: &Path) -> Result<u64, String> {
+    disk_usage(path, &[]).map(|usage| usage.total)
+}
+
 /// Removes a file, or a directory with everything under it; one already
 /// gone counts as removed.
 fn remove_path(path: &Path) -> Result<(), String> {
@@ -894,7 +913,7 @@ fn remove_tree(path: &Path) -> Result<(), String> {
         .map_err(|error| format!("could not remove {}: {error}", path.display()))
 }
 
-fn read_directory(path: &Path) -> Result<Vec<PathBuf>, String> {
+pub(crate) fn read_directory(path: &Path) -> Result<Vec<PathBuf>, String> {
     std::fs::read_dir(path)
         .and_then(|entries| {
             entries
@@ -1046,7 +1065,7 @@ mod tests {
             .iter()
             .map(|item| {
                 let kind = match &item.kind {
-                    Kind::Cache => "cache".to_owned(),
+                    Kind::Cache | Kind::MemoryCache(_) => "cache".to_owned(),
                     Kind::Unit(key) => format!("unit {key}"),
                     Kind::TestFiles => "test files".to_owned(),
                 };

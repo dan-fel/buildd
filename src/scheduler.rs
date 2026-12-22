@@ -339,6 +339,8 @@ struct Slot {
     /// Of `size`, what its kept targets hold, which the disk budget leaves
     /// out: a run into one keeps it between runs on purpose.
     kept: u64,
+    /// What its incremental caches took in memory when last measured.
+    in_memory: u64,
     /// The compilation of its latest build and its target's measured size
     /// when that build started, while that build is the only one since the
     /// measurement: the next measurement tells what it added.
@@ -377,7 +379,7 @@ impl Slot {
     fn last_use(&self, item: &Evictable) -> (SystemTime, u32) {
         let recorded = match &item.kind {
             Kind::Unit(unit) => self.units.get(unit),
-            Kind::Cache | Kind::TestFiles => None,
+            Kind::Cache | Kind::MemoryCache(_) | Kind::TestFiles => None,
         };
         recorded.map_or((item.written, 0), |used| {
             (
@@ -487,6 +489,9 @@ impl Slot {
     fn sized(&mut self, inventory: Option<&Inventory>) {
         self.size = inventory.map(|inventory| inventory.total);
         self.kept = inventory.map_or(0, Inventory::kept);
+        if let Some(inventory) = inventory {
+            self.in_memory = inventory.in_memory();
+        }
         assert!(
             self.kept <= self.size.unwrap_or(0),
             "kept targets are part of their target"
@@ -608,6 +613,8 @@ pub(crate) struct Scheduler<D> {
     /// The latest eviction took what builds used in the last ten minutes.
     undersized: bool,
     disk_budget: u64,
+    /// What incremental caches kept in memory may take there.
+    memory_caches: u64,
     /// How long a kept target stays without a run using it.
     kept_unused: Duration,
     min_free: u64,
@@ -729,6 +736,10 @@ impl<D: Distance> Scheduler<D> {
             evicting: None,
             undersized: false,
             disk_budget: config.disk,
+            memory_caches: config
+                .incremental
+                .as_ref()
+                .map_or(u64::MAX, |memory| memory.limit),
             kept_unused: config.kept_unused,
             min_free: config.min_free,
             build_headroom: config.build_headroom,
@@ -790,6 +801,7 @@ impl<D: Distance> Scheduler<D> {
             idle_since: Instant::now(),
             size: None,
             kept: 0,
+            in_memory: 0,
             growing: None,
             inventory: None,
             maintenance_error: None,
@@ -1393,7 +1405,7 @@ impl<D: Distance> Scheduler<D> {
                     .iter()
                     .filter_map(|item| match &item.kind {
                         Kind::Unit(unit) => Some(unit.as_str()),
-                        Kind::Cache | Kind::TestFiles => None,
+                        Kind::Cache | Kind::MemoryCache(_) | Kind::TestFiles => None,
                     })
                     .collect::<HashSet<_>>();
                 let recorded = slot.units.len();
@@ -1503,7 +1515,11 @@ impl<D: Distance> Scheduler<D> {
                     .items
                     .iter()
                     .enumerate()
-                    .filter(move |(_, evictable)| floor || !evictable.kept())
+                    // Caches in memory free no disk.
+                    .filter(move |(_, evictable)| {
+                        !matches!(evictable.kind, Kind::MemoryCache(_))
+                            && (floor || !evictable.kept())
+                    })
                     .map(move |(item, evictable)| {
                         let last_use = slot.last_use(evictable);
                         let is_recent = last_use.0 > recent;
@@ -1647,7 +1663,7 @@ impl<D: Distance> Scheduler<D> {
                                 && slot.last_use(item).0 <= expired
                                 && !wanted.contains(&(slot.repository.as_path(), unit.clone()))
                         }
-                        Kind::Cache | Kind::TestFiles => false,
+                        Kind::Cache | Kind::MemoryCache(_) | Kind::TestFiles => false,
                     })
                     .map(|(item, _)| item)
                     .collect::<Vec<_>>();
@@ -1655,6 +1671,53 @@ impl<D: Distance> Scheduler<D> {
             })
             .collect();
         self.begin_eviction(Shortage::default(), chosen)
+    }
+
+    /// What the slots' incremental caches take in memory, as last measured.
+    fn in_memory(&self) -> u64 {
+        self.slots.iter().map(|slot| slot.in_memory).sum()
+    }
+
+    /// Makes incremental caches in memory fit what they may take, with a
+    /// tenth to spare: idle slots give up those written longest ago.
+    fn trim_memory_caches(&mut self) -> Option<Effect> {
+        let used = self.in_memory();
+        if self.evicting.is_some() || used <= self.memory_caches {
+            return None;
+        }
+        let needed = used - (self.memory_caches - self.memory_caches / 10);
+        let mut caches = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| !slot.busy())
+            .filter_map(|(index, slot)| Some((index, slot.inventory.as_ref()?)))
+            .flat_map(|(index, inventory)| {
+                inventory
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter_map(move |(item, evictable)| match evictable.kind {
+                        Kind::MemoryCache(bytes) => Some((evictable.written, index, item, bytes)),
+                        Kind::Cache | Kind::Unit(_) | Kind::TestFiles => None,
+                    })
+            })
+            .collect::<Vec<_>>();
+        caches.sort_unstable();
+        let mut chosen = BTreeMap::<usize, Vec<usize>>::new();
+        let mut bytes = 0;
+        for (_, index, item, size) in caches {
+            if bytes >= needed {
+                break;
+            }
+            bytes += size;
+            chosen.entry(index).or_default().push(item);
+        }
+        let shortage = Shortage {
+            over_memory: used - self.memory_caches,
+            ..Shortage::default()
+        };
+        self.begin_eviction(shortage, chosen)
     }
 
     /// Marks the slots in `chosen` evicting and emits the removal effect.
@@ -1734,6 +1797,10 @@ impl<D: Distance> Scheduler<D> {
                 in_use += usize::from(slot.last_use(&item).0 > recent);
                 match item.kind {
                     Kind::Cache => caches += 1,
+                    Kind::MemoryCache(bytes) => {
+                        caches += 1;
+                        freed += bytes;
+                    }
                     Kind::Unit(unit) => {
                         units += 1;
                         forgotten |= slot.units.remove(&unit).is_some();
@@ -1851,6 +1918,7 @@ impl<D: Distance> Scheduler<D> {
         }
         // Before eviction covers a shortage with what builds still use.
         effects.extend(self.expire_kept_targets());
+        effects.extend(self.trim_memory_caches());
         let mut waits = HashMap::new();
         self.disk_wait = self.keep_disk(None, &mut effects);
         if let Some(wait) = self.disk_wait.clone() {
@@ -2212,6 +2280,7 @@ impl<D: Distance> Scheduler<D> {
         let shortage = Shortage {
             over_budget: self.disk_used().saturating_sub(self.disk_budget),
             under_floor: headroom.required().saturating_sub(free),
+            over_memory: 0,
         };
         if let Some(slot) = self
             .slots
@@ -2241,7 +2310,10 @@ impl<D: Distance> Scheduler<D> {
                 .slots
                 .iter()
                 .any(|slot| slot.size.is_none() && slot.unmeasured > 0);
-        let pressure = shortage.needed() > 0 || near_budget || unknown;
+        // Caches in memory grow unseen while a busy host's slots wait for a
+        // quiet period: past half of what they may take, scan at once.
+        let near_memory = unmeasured > 0 && self.in_memory() > self.memory_caches / 2;
+        let pressure = shortage.needed() > 0 || near_budget || near_memory || unknown;
         // The build's own slot is measured after its build, like any other.
         let keep = build.and_then(|(_, slot)| slot);
         if pressure {
@@ -2876,6 +2948,7 @@ impl<D: Distance> Scheduler<D> {
             idle_since: Instant::now(),
             size: None,
             kept: 0,
+            in_memory: 0,
             growing: None,
             inventory: None,
             maintenance_error: None,
@@ -3160,6 +3233,7 @@ mod tests {
             disk_wait: Duration::from_secs(120),
             remotes: Vec::new(),
             prewarm: Vec::new(),
+            incremental: None,
         };
         let mut scheduler = Scheduler::new(&config, Table::default());
         scheduler.observe_disk(Some(u64::MAX));
@@ -3546,6 +3620,7 @@ mod tests {
         Shortage {
             over_budget: bytes,
             under_floor: 0,
+            over_memory: 0,
         }
     }
 
@@ -4633,6 +4708,7 @@ mod tests {
         let floor = |under_floor| Shortage {
             over_budget: 0,
             under_floor,
+            over_memory: 0,
         };
         // Cold units (5 + 6 + 7 = 18), one recent unit (8), one kept target (50).
         scheduler.measured(
@@ -4767,6 +4843,70 @@ mod tests {
     }
 
     #[test]
+    fn caches_in_memory_are_trimmed_to_their_limit_and_never_for_disk() {
+        let mut scheduler = scheduler(2);
+        scheduler.memory_caches = 100;
+        let old = SystemTime::now() - Duration::from_secs(60 * 60);
+        let cache = |name: &str, age: u64, bytes| Evictable {
+            paths: vec![Path::new("/target").join(name)],
+            kind: Kind::MemoryCache(bytes),
+            written: old - Duration::from_secs(age),
+            freeable: 0,
+            bytes: 0,
+        };
+        let holding = |items| {
+            Ok(Inventory {
+                total: 0,
+                items,
+                shared: Vec::new(),
+            })
+        };
+        for index in 0..2 {
+            scheduler.restore("/repo/.git".into(), index, None, SlotRecord::default());
+        }
+        scheduler.measurement_due(Instant::now() + MEASURE_QUIET);
+        let within = scheduler.measured(
+            SlotKey(0),
+            holding(vec![cache("a-new", 1, 50), cache("a-oldest", 9, 40)]),
+        );
+        assert!(
+            !within
+                .iter()
+                .any(|effect| matches!(effect, Effect::Evict(_))),
+            "{within:?}"
+        );
+        // 130 of 100: the oldest go, wherever they are, down to 90.
+        let over = scheduler.measured(
+            SlotKey(1),
+            holding(vec![cache("b-old", 5, 30), cache("b-new", 0, 10)]),
+        );
+        let eviction = over
+            .iter()
+            .find(|effect| matches!(effect, Effect::Evict(_)))
+            .expect("over the limit");
+        assert_eq!(removed(eviction), [(0, vec!["a-oldest".into()])]);
+        let done = scheduler.evicted(vec![(SlotKey(0), Ok(()))]);
+        let [
+            EventKind::Evicted {
+                shortage,
+                freed,
+                caches,
+                ..
+            },
+        ] = reports(&done)[..]
+        else {
+            panic!("{done:?}");
+        };
+        assert_eq!((shortage.over_memory, *freed, *caches), (30, 40, 1));
+        assert_eq!((scheduler.in_memory(), scheduler.disk_used()), (90, 0));
+        let floor = Shortage {
+            under_floor: 10,
+            ..Shortage::default()
+        };
+        assert!(scheduler.evict(floor, None).is_none(), "they free no disk");
+    }
+
+    #[test]
     fn finished_events_report_wait_reasons_and_admission_reservations() {
         let mut scheduler = scheduler(2);
         scheduler.memory = 20;
@@ -4871,6 +5011,7 @@ mod tests {
         let floor = |under_floor| Shortage {
             over_budget: 0,
             under_floor,
+            over_memory: 0,
         };
         let eviction = scheduler.evict(floor(10), None).unwrap();
         assert_eq!(removed(&eviction), [(0, vec![unit.clone()])]);
@@ -6264,6 +6405,7 @@ mod tests {
             let shortage = Shortage {
                 over_budget: 100,
                 under_floor: if external { 20 } else { 110 },
+                over_memory: 0,
             };
             let eviction = scheduler.evict(shortage, None).unwrap();
             assert_eq!(removed(&eviction), [(0, units[..2].to_vec())]);

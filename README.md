@@ -59,6 +59,15 @@ Memory reservations use past peaks, not OS limits. By default, an unfamiliar
 compilation runs alone to learn its memory needs. Optional branch prewarming
 can prepare caches while the host is otherwise idle.
 
+On a machine with memory to spare, slots can keep incremental caches there.
+They are most of what builds write to disk, and a restart only costs the time
+to make them again:
+
+```toml
+incremental_dir = "/dev/shm/buildd"
+incremental_gib = 100   # on top of memory_gib
+```
+
 ## Use other machines
 
 Install buildd and the required toolchains on each host, then add a remote

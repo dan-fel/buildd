@@ -267,6 +267,9 @@ pub fn run(home: &Path, config: Config) -> Result<Infallible, String> {
         .name("buildd-accept".into())
         .spawn(move || accepting.accept(&listener))
         .map_err(|error| format!("could not start accepting clients: {error}"))?;
+    if let Some(memory) = &config.incremental {
+        memory.open()?;
+    }
     let mut scheduler = Scheduler::new(&config, GitDistance::default());
     restore_slots(home, &mut scheduler)?;
     crate::prewarm::spawn(home, config.prewarm.clone());
@@ -1876,6 +1879,7 @@ impl Daemon {
                     logs,
                     runs: self.home.join("runs"),
                     budget: self.budget.clone(),
+                    incremental: self.config.incremental.clone(),
                     test_jobs: self.config.test_jobs,
                     priority,
                     workspace,
@@ -1905,11 +1909,18 @@ impl Daemon {
             }) => {
                 let directory = SlotDirectory::new(&self.home, &repository, slot);
                 let name = slot_name(&repository, slot);
+                let memory = self.config.incremental.clone();
                 let events = self.events.clone();
                 let spawned = std::thread::Builder::new()
                     .name("buildd-measure".into())
                     .spawn(move || {
-                        let inventory = directory.inventory().inspect_err(|error| {
+                        let inventory = directory.inventory().and_then(|mut inventory| {
+                            if let Some(memory) = &memory {
+                                inventory.items.extend(memory.items(&directory)?);
+                            }
+                            Ok(inventory)
+                        });
+                        let inventory = inventory.inspect_err(|error| {
                             log!("slot {name} could not be measured: {error}");
                         });
                         // Knowing the packages lets slot choice weigh changes
@@ -1991,6 +2002,10 @@ fn log_eviction(kind: &EventKind, budget: u64, floor: u64) {
         panic!("only evictions are logged as evictions");
     };
     let why = match (shortage.over_budget, shortage.under_floor) {
+        (0, 0) if shortage.over_memory > 0 => format!(
+            "{} over the memory for incremental caches",
+            gib(shortage.over_memory)
+        ),
         (0, 0) => "kept targets long unused".into(),
         (0, under) => format!(
             "{} short of free-space reservations (floor {})",
@@ -2134,6 +2149,8 @@ struct Building {
     test_jobs: usize,
     /// What the build's processes run at.
     priority: config::Priority,
+    /// Where the slot keeps its incremental caches, when not in its target.
+    incremental: Option<config::IncrementalMemory>,
     /// The repository's workspace, once known: what decides which test
     /// binaries a run of every test may skip.
     workspace: Option<Workspace>,
@@ -2201,6 +2218,9 @@ impl Building {
         if !operation.command.uses_cargo() {
             lease.fixed_share();
             return self.run_command();
+        }
+        if let Err(reason) = crate::incremental::prepare(self.incremental.as_ref(), &self.slot) {
+            return failed(reason);
         }
         let skipping = match &self.workspace {
             Some(workspace) if !self.start.passed.is_empty() => Some(workspace),

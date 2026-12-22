@@ -1330,7 +1330,8 @@ pub enum EventKind {
     /// `shortage`, or without one kept targets no run had used for long:
     /// `caches` incremental caches, `units` compiled units and
     /// `test_files` directories tests left, `in_use` of them used in the last
-    /// ten minutes, freeing at least `freed` bytes.
+    /// ten minutes, freeing at least `freed` bytes, in memory when that was
+    /// short.
     Evicted {
         shortage: Shortage,
         freed: u64,
@@ -1367,17 +1368,20 @@ pub enum Answer {
 }
 
 /// How far build disk is from its limits, in bytes: the slots' targets
-/// over their budget, or free disk under its floor. Neither when kept
+/// over their budget, or free disk under its floor. None when kept
 /// targets went because no run had used them for long.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Shortage {
     pub over_budget: u64,
     /// Shortfall against the volume floor plus build output reservations.
     pub under_floor: u64,
+    /// Memory incremental caches take over what they may.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub over_memory: u64,
 }
 
 impl Shortage {
-    /// What eviction must free to meet both limits.
+    /// What eviction must free on disk to meet both limits.
     #[must_use]
     pub fn needed(self) -> u64 {
         self.over_budget.max(self.under_floor)

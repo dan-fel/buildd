@@ -2060,6 +2060,42 @@ fn a_configured_branch_is_built_before_anyone_asks() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn incremental_caches_stay_in_memory_and_survive_losing_it() {
+    let memory = TempDir::new();
+    let caches = memory.0.join("caches");
+    let repository = crate_repository(None);
+    let daemon = Daemon::configured(&format!(
+        "slots = 1\njobs = 4\nmin_free_gib = 0\nincremental_dir = {:?}\nincremental_gib = 1\n",
+        caches.display().to_string()
+    ));
+    let build = |content: &str| {
+        std::fs::write(repository.0.join("src/lib.rs"), content).unwrap();
+        let messages = daemon.build(&repository.0, Command::Build, &[]);
+        assert!(outcome(&messages).success(), "{messages:#?}");
+    };
+    let project = || {
+        let mut projects = std::fs::read_dir(&caches).unwrap();
+        projects
+            .next()
+            .expect("the project's caches")
+            .unwrap()
+            .path()
+    };
+    let kept = || {
+        std::fs::read_dir(project().join("0/debug"))
+            .unwrap()
+            .count()
+    };
+    build("pub fn one() {}\n");
+    assert!(kept() > 0, "rustc's caches are in memory");
+    // A restarted machine lost them; Cargo would refuse the dangling link.
+    std::fs::remove_dir_all(project()).unwrap();
+    build("pub fn two() {}\n");
+    assert!(kept() > 0);
+}
+
 /// A committed workspace of two independent packages, `a` and `b`, each
 /// with a unit test.
 fn two_package_workspace() -> TempDir {
